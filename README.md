@@ -4,7 +4,8 @@ Open-source **USB HID + LAN SDK**, **Chrome WebHID Studio**, **Pigweed (`pw_syst
 
 ## Highlights
 
-- **Stock USB HID Unlocked (`0x18d1:0x800b`):** Full two-way support for the reverse-engineered `0x55AA` + `CRC-16/XMODEM` protocol (`0x0701` identity, `0x0710` **off-safe** state updates that don't force the lamp on at night, `0x0711` query, `0x0712` ~2ms touch-slider stream, and `0x0713`/`0x0714` 100-step 16-bit Warm/Cool PWM gamma LUTs).
+- **Stock USB HID + ESP32 Tunnel Unlocked (`0x18d1:0x800b`):** Full two-way support for the reverse-engineered `0x55AA` + `CRC-16/XMODEM` protocol (`0x0701` identity, `0x0710` **off-safe** state updates, `0x0711` query, `0x0712` ~2ms touch-slider stream, `0x0713`/`0x0714`/`0x0715` 35-table 16-bit PWM LUTs, **`0x0741`/`0x0742` USB-to-ESP32 JSON command & log tunnel**, and **`0x0750` ESP32 reboot**)—all running off `5V` USB power alone!
+- **Zero-SoftAP USB Wi-Fi Provisioning & Screwdriver-Free Dual-OTA (`UPDATE`):** Provision Wi-Fi (`open-dlight wifi-provision`), read live ESP32 `swVersion` (`3.0.4`) & DHCP IP, and stage Dual-OTA updates (`ota_1`, leaving factory `ota_0` untouched + `60s` `OtaRollbackGuard` auto-revert) directly over USB without prying open the base.
 - **Google-Grade OSS Stack:**
   - **Firmware & RPC (`MODULE.bazel`, `./bazelw`):** Google **Pigweed** (`Bazel 8.9.0`, `bazelisk v1.31.0`, `protobuf 36.2`, `nanopb`), portable zero-heap C++20 modules (`modules/`), and dual-OTA `ESP32` target (`targets/esp32_ged7`).
   - **Python SDK & CLI (`py/`):** Zero mandatory runtime dependencies, strict `mypy` + `ruff`, `>95%` branch/line test coverage (`uv`).
@@ -22,6 +23,9 @@ uv run open-dlight info
 uv run open-dlight state
 uv run open-dlight set --on --bright 60 --temp 45
 uv run open-dlight lut --table 1
+uv run open-dlight usb-json --type QUERY_DEVICE_INFO
+uv run open-dlight wifi-provision --ssid "YourWiFi"
+uv run open-dlight reboot --wait-ip 8
 uv run open-dlight monitor
 ```
 

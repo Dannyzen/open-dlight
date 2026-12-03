@@ -12,9 +12,15 @@ import {
   OPCODE_GET_INFO,
   OPCODE_GET_LUT,
   OPCODE_GET_STATE,
+  OPCODE_JSON_OR_LOG,
+  OPCODE_REBOOT_ESP32,
+  OPCODE_SEND_JSON,
   OPCODE_SET_STATE,
   type PwmLutEntry,
   buildFrame,
+  decodeUsbJsonOrLog,
+  encodeUsbJsonPayload,
+  extractLocalDeviceId,
   packHidOutputReports,
   parseDeviceInfo,
   parsePwmLutPayload,
@@ -37,6 +43,7 @@ interface PendingWaiter {
   readonly expectOpcode: number;
   readonly sentSeq: number;
   readonly matchSeq: boolean;
+  readonly predicate?: (frame: DLightFrame) => boolean;
   readonly resolve: (frame: DLightFrame) => void;
 }
 
@@ -44,6 +51,8 @@ export class DLightWebHidController {
   private readonly decoder = new FrameStreamDecoder();
   private readonly waiters: PendingWaiter[] = [];
   private readonly touchListeners: Array<(frame: DLightFrame) => void> = [];
+  private readonly logListeners: Array<(text: string) => void> = [];
+  private cachedLocalId: string | null = null;
   private seq = 1;
 
   public constructor(private readonly port: WebHidPortLike) {
@@ -54,10 +63,15 @@ export class DLightWebHidController {
         if (!frame.crcValid) continue;
         if (frame.opcode === OPCODE_EVENT_STATE) {
           for (const cb of this.touchListeners) cb(frame);
+        } else if (frame.opcode === OPCODE_JSON_OR_LOG && frame.payload.length >= 2) {
+          const text = decodeUsbJsonOrLog(frame.payload);
+          for (const cb of this.logListeners) cb(text);
         }
         const idx = this.waiters.findIndex(
           (w) =>
-            w.expectOpcode === frame.opcode && (!w.matchSeq || w.sentSeq === frame.seq),
+            w.expectOpcode === frame.opcode &&
+            (!w.matchSeq || w.sentSeq === frame.seq) &&
+            (!w.predicate || w.predicate(frame)),
         );
         if (idx >= 0) {
           const matched = this.waiters.splice(idx, 1)[0];
@@ -79,18 +93,27 @@ export class DLightWebHidController {
     this.touchListeners.push(cb);
   }
 
+  public onEsp32Log(cb: (text: string) => void): void {
+    this.logListeners.push(cb);
+  }
+
   public async request(
     opcode: number,
     payload: Uint8Array = new Uint8Array(),
     expectOpcode: number = opcode,
     matchSeq = true,
+    predicate?: (frame: DLightFrame) => boolean,
   ): Promise<DLightFrame> {
     const sentSeq = this.seq & 0xff;
     this.seq = (this.seq + 1) & 0xff;
     const frame = buildFrame(opcode, payload, sentSeq);
 
     const responsePromise = new Promise<DLightFrame>((resolve) => {
-      this.waiters.push({ expectOpcode, sentSeq, matchSeq, resolve });
+      this.waiters.push(
+        predicate
+          ? { expectOpcode, sentSeq, matchSeq, predicate, resolve }
+          : { expectOpcode, sentSeq, matchSeq, resolve },
+      );
     });
 
     for (const r of packHidOutputReports(frame)) {
@@ -101,7 +124,62 @@ export class DLightWebHidController {
 
   public async getDeviceInfo(): Promise<DeviceInfoPayload> {
     const frame = await this.request(OPCODE_GET_INFO, new Uint8Array(), OPCODE_GET_INFO);
+    this.cachedLocalId = extractLocalDeviceId(frame.payload);
     return parseDeviceInfo(frame.payload);
+  }
+
+  private async resolveLocalId(): Promise<string> {
+    if (this.cachedLocalId !== null) return this.cachedLocalId;
+    await this.getDeviceInfo();
+    return this.cachedLocalId ?? "";
+  }
+
+  public async sendEsp32Json(
+    commandType: string,
+    extra: Record<string, unknown> = {},
+  ): Promise<Record<string, unknown>> {
+    const localId = await this.resolveLocalId();
+    const commandId = `${String(Date.now())}_${String(this.seq)}`;
+    const payload = encodeUsbJsonPayload({
+      commandId,
+      deviceId: localId,
+      commandType,
+      ...extra,
+    });
+
+    const replyFrame = await this.request(
+      OPCODE_SEND_JSON,
+      payload,
+      OPCODE_JSON_OR_LOG,
+      false,
+      (f) => decodeUsbJsonOrLog(f.payload).includes('"status"'),
+    );
+    return JSON.parse(decodeUsbJsonOrLog(replyFrame.payload)) as Record<string, unknown>;
+  }
+
+  public async queryEsp32Info(): Promise<Record<string, unknown>> {
+    return this.sendEsp32Json("QUERY_DEVICE_INFO", { commands: [] });
+  }
+
+  public async provisionWifiOverUsb(
+    ssid: string,
+    password: string,
+  ): Promise<Record<string, unknown>> {
+    return this.sendEsp32Json("SSID_CONNECT", { ssid, password });
+  }
+
+  public async triggerUsbOtaUpdate(
+    url: string,
+    swVersion?: string,
+  ): Promise<Record<string, unknown>> {
+    return this.sendEsp32Json(
+      "UPDATE",
+      swVersion !== undefined ? { url, swVersion } : { url },
+    );
+  }
+
+  public async rebootEsp32OverUsb(): Promise<void> {
+    await this.request(OPCODE_REBOOT_ESP32, new Uint8Array(), OPCODE_ACK);
   }
 
   public async getState(): Promise<DLightFrame> {

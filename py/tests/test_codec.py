@@ -3,16 +3,22 @@ from __future__ import annotations
 import pytest
 
 from open_dlight.codec import (
+    DEFAULT_HID_INTER_REPORT_DELAY_S,
     OPCODE_ACK,
     OPCODE_EVENT_STATE,
     OPCODE_GET_INFO,
     OPCODE_GET_STATE,
+    OPCODE_JSON_OR_LOG,
+    OPCODE_REBOOT_ESP32,
+    OPCODE_SEND_JSON,
     OPCODE_SET_LUT,
     FrameStreamDecoder,
     PwmLutEntry,
     build_frame,
     crc16_xmodem,
+    decode_usb_json_or_log,
     encode_pwm_lut_payload,
+    encode_usb_json_payload,
     extract_hid_chunk_payload,
     pack_hid_output_reports,
     parse_device_info,
@@ -91,9 +97,20 @@ def test_device_info_parsing_and_secret_redaction() -> None:
     assert info.serial == "GLSN00000001"
     assert info.manufacturer == "Google"
     assert info.device_id == "FAKEID01"
+    assert info.local_device_id == "FAKETOK1"
     assert info.mac_address == "00:11:22:33:44:55"
     dumped = str(info.to_public_dict())
     assert "FAKETOK1" not in dumped
+
+    assert OPCODE_SEND_JSON == 0x0741
+    assert OPCODE_JSON_OR_LOG == 0x0742
+    assert OPCODE_REBOOT_ESP32 == 0x0750
+    assert abs(DEFAULT_HID_INTER_REPORT_DELAY_S - 0.008) < 1e-9
+
+    tunneled = encode_usb_json_payload({"commandType": "QUERY_DEVICE_INFO"})
+    assert decode_usb_json_or_log(tunneled) == '{"commandType":"QUERY_DEVICE_INFO"}'
+    with pytest.raises(ValueError, match="Truncated"):
+        decode_usb_json_or_log(b"\x00\x10short")
 
     with pytest.raises(ValueError, match="too short"):
         parse_device_info(b"\x01\x02")

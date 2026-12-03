@@ -16,6 +16,11 @@ export const OPCODE_GET_STATE = 0x0711;
 export const OPCODE_EVENT_STATE = 0x0712;
 export const OPCODE_SET_LUT = 0x0713;
 export const OPCODE_GET_LUT = 0x0714;
+export const OPCODE_COMMIT_LUT = 0x0715;
+export const OPCODE_GET_TOUCH_CONFIG = 0x0730;
+export const OPCODE_SEND_JSON = 0x0741;
+export const OPCODE_JSON_OR_LOG = 0x0742;
+export const OPCODE_REBOOT_ESP32 = 0x0750;
 export const OPCODE_ACK = 0x07ac;
 
 const MIN_TAIL_LEN = 5;
@@ -106,7 +111,7 @@ export function packHidOutputReports(
   return reports;
 }
 
-export function parseDeviceInfo(payload: Uint8Array): DeviceInfoPayload {
+function parseInfoStrings(payload: Uint8Array): { headerHex: string; strings: string[] } {
   if (payload.length < 8) {
     throw new RangeError(`0x0701 payload too short (${String(payload.length)}B)`);
   }
@@ -130,14 +135,18 @@ export function parseDeviceInfo(payload: Uint8Array): DeviceInfoPayload {
   if (strings.length < 6) {
     throw new RangeError(`Expected 6 strings in 0x0701 payload, got ${String(strings.length)}`);
   }
+  return { headerHex, strings };
+}
 
+export function parseDeviceInfo(payload: Uint8Array): DeviceInfoPayload {
+  const { headerHex, strings } = parseInfoStrings(payload);
   const [model = "", serial = "", manufacturer = "", deviceId = "", , rawMac = ""] = strings;
   const macAddress =
     rawMac.length === 12
       ? Array.from({ length: 6 }, (_, i) => rawMac.slice(i * 2, i * 2 + 2)).join(":")
       : rawMac;
 
-  // strings[4] is an internal pairing token and is intentionally omitted.
+  // strings[4] (localDeviceId) is omitted from public DeviceInfoPayload so JSON/UI logs stay redacted.
   return {
     headerHex,
     model,
@@ -146,6 +155,32 @@ export function parseDeviceInfo(payload: Uint8Array): DeviceInfoPayload {
     deviceId,
     macAddress,
   };
+}
+
+export function extractLocalDeviceId(payload: Uint8Array): string {
+  const { strings } = parseInfoStrings(payload);
+  return strings[4] ?? "";
+}
+
+export function encodeUsbJsonPayload(command: Record<string, unknown>): Uint8Array {
+  const raw = new TextEncoder().encode(JSON.stringify(command));
+  const out = new Uint8Array(2 + raw.length);
+  const view = new DataView(out.buffer);
+  view.setUint16(0, raw.length, false);
+  out.set(raw, 2);
+  return out;
+}
+
+export function decodeUsbJsonOrLog(payload: Uint8Array): string {
+  if (payload.length < 2) {
+    throw new RangeError(`Truncated 0x0742 payload (${String(payload.length)}B)`);
+  }
+  const view = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
+  const declared = view.getUint16(0, false);
+  if (payload.length < 2 + declared) {
+    throw new RangeError("Truncated 0x0742 body");
+  }
+  return new TextDecoder().decode(payload.subarray(2, 2 + declared));
 }
 
 export function encodePwmLutPayload(

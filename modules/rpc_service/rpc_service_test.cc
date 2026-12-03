@@ -54,6 +54,40 @@ TEST(RpcServiceTest, MegawinTouchPacketUpdatesCoordinatorState) {
   EXPECT_EQ(coord.state().brightness_pct, static_cast<uint8_t>(0x22));
 }
 
+class FakeBootControl final : public BootPartitionControl {
+ public:
+  bool RollbackToPreviousSlotAndReboot() noexcept override {
+    ++rollback_calls;
+    return true;
+  }
+  bool MarkCurrentSlotValid() noexcept override {
+    ++confirm_calls;
+    return true;
+  }
+  int rollback_calls = 0;
+  int confirm_calls = 0;
+};
+
+TEST(RpcServiceTest, OtaRollbackGuardRevertsUnconfirmedBootAndDisarmsOnConfirm) {
+  FakeBootControl boot;
+  OtaRollbackGuard guard(&boot, /*pending_verify=*/true, /*deadline_ms=*/60000U);
+
+  EXPECT_FALSE(guard.PollElapsed(/*elapsed_ms=*/59999U));
+  EXPECT_EQ(boot.rollback_calls, 0);
+
+  // Reaching 60000 ms without confirmation triggers automatic rollback to ota_0!
+  EXPECT_TRUE(guard.PollElapsed(/*elapsed_ms=*/60000U));
+  EXPECT_EQ(boot.rollback_calls, 1);
+
+  // Second instance confirmed via RPC before deadline never rolls back.
+  FakeBootControl boot2;
+  OtaRollbackGuard confirmed(&boot2, /*pending_verify=*/true, /*deadline_ms=*/60000U);
+  EXPECT_TRUE(confirmed.ConfirmImage());
+  EXPECT_EQ(boot2.confirm_calls, 1);
+  EXPECT_FALSE(confirmed.PollElapsed(/*elapsed_ms=*/90000U));
+  EXPECT_EQ(boot2.rollback_calls, 0);
+}
+
 }  // namespace
 }  // namespace open_dlight::rpc
 

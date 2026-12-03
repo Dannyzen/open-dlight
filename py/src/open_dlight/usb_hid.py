@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
+import json
+import secrets
 import time
 from collections.abc import Callable
 from typing import Protocol, Self
 
 from .codec import (
+    DEFAULT_HID_INTER_REPORT_DELAY_S,
     OPCODE_ACK,
     OPCODE_COMMIT_LUT,
     OPCODE_GET_INFO,
     OPCODE_GET_LUT,
     OPCODE_GET_STATE,
+    OPCODE_JSON_OR_LOG,
+    OPCODE_REBOOT_ESP32,
+    OPCODE_SEND_JSON,
     OPCODE_SET_LUT,
     OPCODE_SET_STATE,
     DeviceInfoPayload,
@@ -19,7 +25,9 @@ from .codec import (
     FrameStreamDecoder,
     PwmLutEntry,
     build_frame,
+    decode_usb_json_or_log,
     encode_pwm_lut_payload,
+    encode_usb_json_payload,
     extract_hid_chunk_payload,
     pack_hid_output_reports,
     parse_device_info,
@@ -94,6 +102,8 @@ class DLightUsbClient:
         self.decoder = FrameStreamDecoder()
         self._on_chunk = on_chunk
         self._seq = 1
+        self._cached_local_id: str | None = None
+        self._pending_frames: list[DLightFrame] = []
 
     def send(self, opcode: int, payload: bytes = b"") -> int:
         seq = self._seq & 0xFF
@@ -102,12 +112,15 @@ class DLightUsbClient:
         reports = pack_hid_output_reports(frame)
         for idx, (rid, rbytes) in enumerate(reports):
             if idx > 0 and not isinstance(self.backend, MockHIDBackend):
-                time.sleep(0.004)
+                time.sleep(DEFAULT_HID_INTER_REPORT_DELAY_S)
             self.backend.send_output_report(rid, rbytes)
         return seq
 
     def poll_frames(self, timeout_s: float) -> list[DLightFrame]:
         frames: list[DLightFrame] = []
+        if self._pending_frames:
+            frames.extend(self._pending_frames)
+            self._pending_frames.clear()
         for rid, payload in self.backend.poll_chunks(timeout_s):
             if self._on_chunk is not None:
                 self._on_chunk(rid, payload)
@@ -127,18 +140,106 @@ class DLightUsbClient:
         sent_seq = self.send(opcode, payload)
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            for frame in self.poll_frames(0.03):
+            batch = self.poll_frames(0.03)
+            for idx, frame in enumerate(batch):
                 if (
                     frame.opcode == expect_opcode
                     and frame.crc_valid
                     and (not match_seq or frame.seq == sent_seq)
                 ):
+                    if idx + 1 < len(batch):
+                        self._pending_frames.extend(batch[idx + 1 :])
                     return frame
         raise TimeoutError(f"Timed out waiting for 0x{expect_opcode:04x} (seq=0x{sent_seq:02x})")
 
     def get_device_info(self) -> DeviceInfoPayload:
         frame = self.request(OPCODE_GET_INFO, expect_opcode=OPCODE_GET_INFO)
-        return parse_device_info(frame.payload)
+        info = parse_device_info(frame.payload)
+        if info.local_device_id:
+            self._cached_local_id = info.local_device_id
+        return info
+
+    def _resolve_local_id(self) -> str:
+        if self._cached_local_id:
+            return self._cached_local_id
+        info = self.get_device_info()
+        return info.local_device_id
+
+    def send_esp32_json(
+        self,
+        command_type: str,
+        *,
+        extra: dict[str, object] | None = None,
+        timeout_s: float = 2.0,
+    ) -> dict[str, object]:
+        """Tunnel a JSON command to the internal ESP32 over USB 0x0741 and await 0x0742 reply."""
+        local_id = self._resolve_local_id()
+        cmd_id = f"{int(time.time() * 1000)}_{secrets.token_hex(3)}"
+        cmd: dict[str, object] = {
+            "commandId": cmd_id,
+            "deviceId": local_id,
+            "commandType": command_type,
+        }
+        if extra:
+            cmd.update(extra)
+
+        self.poll_frames(0.01)
+        self.send(OPCODE_SEND_JSON, encode_usb_json_payload(cmd))
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            for frame in self.poll_frames(0.03):
+                if frame.opcode != OPCODE_JSON_OR_LOG or not frame.crc_valid:
+                    continue
+                try:
+                    parsed = json.loads(decode_usb_json_or_log(frame.payload))
+                except (ValueError, json.JSONDecodeError):
+                    continue
+                if isinstance(parsed, dict) and "status" in parsed:
+                    return parsed
+        raise TimeoutError(f"Timed out waiting for ESP32 0x0742 response to {command_type}")
+
+    def query_esp32_info(self) -> dict[str, object]:
+        return self.send_esp32_json("QUERY_DEVICE_INFO", extra={"commands": []})
+
+    def query_esp32_states(self) -> dict[str, object]:
+        return self.send_esp32_json("QUERY_DEVICE_STATES", extra={"commands": []})
+
+    def provision_wifi_usb(self, ssid: str, password: str) -> dict[str, object]:
+        """Provision Wi-Fi credentials directly over USB 0x0741 (zero SoftAP reset needed)."""
+        return self.send_esp32_json(
+            "SSID_CONNECT",
+            extra={"ssid": ssid, "password": password},
+        )
+
+    def trigger_usb_ota_update(
+        self,
+        url: str,
+        *,
+        sw_version: str | None = None,
+    ) -> dict[str, object]:
+        """Trigger Dual-OTA firmware download into inactive `ota_1` over USB 0x0741."""
+        extra: dict[str, object] = {"url": url}
+        if sw_version is not None:
+            extra["swVersion"] = sw_version
+        return self.send_esp32_json("UPDATE", extra=extra)
+
+    def reboot_esp32(self, *, wait_for_ip_s: float = 0.0) -> str | None:
+        """Reboot internal ESP32 via USB 0x0750; optionally await DHCP IP on 0x0742."""
+        self.request(OPCODE_REBOOT_ESP32, b"", expect_opcode=OPCODE_ACK)
+        if wait_for_ip_s <= 0:
+            return None
+        prefix = "Connected with IP Address:"
+        deadline = time.monotonic() + wait_for_ip_s
+        while time.monotonic() < deadline:
+            for frame in self.poll_frames(0.05):
+                if frame.opcode == OPCODE_JSON_OR_LOG and frame.crc_valid:
+                    try:
+                        text = decode_usb_json_or_log(frame.payload)
+                    except ValueError:
+                        continue
+                    if prefix in text:
+                        return text.split(prefix, 1)[1].strip()
+        return None
 
     def get_state(self) -> DLightFrame:
         return self.request(OPCODE_GET_STATE, expect_opcode=OPCODE_GET_STATE)

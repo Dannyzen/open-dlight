@@ -44,4 +44,26 @@ bool DLightCoordinator::OnMegawinRxBytes(
   return state_updated;
 }
 
+bool OtaRollbackGuard::ConfirmImage() noexcept {
+  if (!pending_verify_) {
+    return true;
+  }
+  if (control_ != nullptr && control_->MarkCurrentSlotValid()) {
+    pending_verify_ = false;
+    return true;
+  }
+  return false;
+}
+
+bool OtaRollbackGuard::PollElapsed(uint32_t elapsed_ms) noexcept {
+  if (!pending_verify_ || elapsed_ms < deadline_ms_) {
+    return false;
+  }
+  pending_verify_ = false;
+  if (control_ != nullptr) {
+    return control_->RollbackToPreviousSlotAndReboot();
+  }
+  return false;
+}
+
 }  // namespace open_dlight::rpc

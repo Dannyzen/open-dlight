@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import struct
 from dataclasses import dataclass
 
@@ -20,12 +21,16 @@ OPCODE_SET_LUT = 0x0713
 OPCODE_GET_LUT = 0x0714
 OPCODE_COMMIT_LUT = 0x0715
 OPCODE_GET_TOUCH_CONFIG = 0x0730
+OPCODE_SEND_JSON = 0x0741
+OPCODE_JSON_OR_LOG = 0x0742
+OPCODE_REBOOT_ESP32 = 0x0750
 OPCODE_ACK = 0x07AC
 
 MIN_TAIL_LEN = 5
 MAX_TAIL_LEN = 1024
 LUT_ENTRY_COUNT = 100
 DEFAULT_HID_TX_CHUNK_SIZE = 16  # Prevents overflowing Megawin 8051 32B UART FIFO
+DEFAULT_HID_INTER_REPORT_DELAY_S = 0.008  # Hardware-verified 0% byte loss on long JSON frames
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,7 +54,7 @@ class DLightFrame:
 
 @dataclass(frozen=True, slots=True)
 class DeviceInfoPayload:
-    """Parsed 0x0701 GET_DEVICE_INFO payload with internal pairing key omitted."""
+    """Parsed 0x0701 GET_DEVICE_INFO payload (`local_device_id` omitted from public dicts)."""
 
     header_hex: str
     model: str
@@ -57,6 +62,7 @@ class DeviceInfoPayload:
     manufacturer: str
     device_id: str
     mac_address: str
+    local_device_id: str = ""
 
     def to_public_dict(self) -> dict[str, str]:
         return {
@@ -159,7 +165,26 @@ def parse_device_info(payload: bytes) -> DeviceInfoPayload:
         manufacturer=strings[2],
         device_id=strings[3],
         mac_address=mac_fmt,
+        local_device_id=strings[4],
     )
+
+
+def encode_usb_json_payload(command: dict[str, object]) -> bytes:
+    """Encode a JSON command dict for 0x0741 USB-to-ESP32 injection (`u16_be_len + utf8`)."""
+    raw = json.dumps(command, separators=(",", ":")).encode("utf-8")
+    return len(raw).to_bytes(2, "big") + raw
+
+
+def decode_usb_json_or_log(payload: bytes) -> str:
+    """Decode a 2-byte length-prefixed 0x0742 ESP32 JSON reply or async log string."""
+    if len(payload) < 2:
+        raise ValueError(f"Truncated 0x0742 payload ({len(payload)} bytes)")
+    declared = (payload[0] << 8) | payload[1]
+    if len(payload) < 2 + declared:
+        raise ValueError(
+            f"Truncated 0x0742 body: declared {declared} bytes, got {len(payload) - 2}"
+        )
+    return payload[2 : 2 + declared].decode("utf-8", errors="replace")
 
 
 def encode_pwm_lut_payload(table_id: int, entries: list[PwmLutEntry]) -> bytes:

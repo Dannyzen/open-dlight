@@ -23,3 +23,14 @@ Feature: Fail-Closed Repeatable Pigweed Firmware Installation and Factory Recove
     Then the installer verifies the archive SHA-256 before writing
     And flashes the exact 4194304-byte factory image at offset 0x00000000
     And refuses to flash if the attached ESP32 MAC differs unless --force-mac-mismatch is passed
+
+  Scenario: Screwdriver-free Dual-OTA update rejects invalid firmware images or missing consent
+    Given a connected Google dLight reachable over USB 0x0741
+    When usb-ota is invoked without explicit consent or with a non-ESP-IDF binary (missing 0xE9 magic)
+    Then zero HTTP bytes are served and zero 0x0741 UPDATE frames are transmitted
+    And the installer fails closed with BackupVerificationError
+
+  Scenario: Self-reverting OtaRollbackGuard reverts unconfirmed ota_1 boots back to stock ota_0
+    Given a newly booted Pigweed ota_1 firmware image in pending-verify state with a 60s deadline
+    When 60000 milliseconds elapse without an explicit ConfirmOtaImage RPC
+    Then OtaRollbackGuard triggers an automatic boot-partition rollback to stock ota_0 and reboots

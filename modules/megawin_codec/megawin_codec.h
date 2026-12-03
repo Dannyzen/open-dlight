@@ -22,6 +22,11 @@ inline constexpr uint16_t kOpcodeGetState = 0x0711;
 inline constexpr uint16_t kOpcodeEventState = 0x0712;
 inline constexpr uint16_t kOpcodeSetPwmLut = 0x0713;
 inline constexpr uint16_t kOpcodeGetPwmLut = 0x0714;
+inline constexpr uint16_t kOpcodeCommitPwmLut = 0x0715;
+inline constexpr uint16_t kOpcodeGetTouchConfig = 0x0730;
+inline constexpr uint16_t kOpcodeSendEsp32Json = 0x0741;
+inline constexpr uint16_t kOpcodeEsp32JsonOrLog = 0x0742;
+inline constexpr uint16_t kOpcodeRebootEsp32 = 0x0750;
 inline constexpr uint16_t kOpcodeAck = 0x07AC;
 
 inline constexpr size_t kMinTailLen = 5;
@@ -48,6 +53,18 @@ inline constexpr size_t kMaxFrameSize = 4 + kMaxTailLen;
                                  std::span<const uint8_t> payload,
                                  uint8_t seq,
                                  std::span<uint8_t> out) noexcept;
+
+// Encodes a 2-byte big-endian length prefix followed by `body` for 0x0741/0x0742
+// USB-to-ESP32 JSON/log tunnel frames. Returns 0 if `out` is too small.
+[[nodiscard]] size_t EncodeLengthPrefixedPayload(
+    std::span<const uint8_t> body,
+    std::span<uint8_t> out) noexcept;
+
+// Decodes a 0x0741/0x0742 payload (`uint16_be_len + body`). Fails closed
+// (returns false) if truncated.
+[[nodiscard]] bool DecodeLengthPrefixedPayload(
+    std::span<const uint8_t> payload,
+    std::span<const uint8_t>& out_body) noexcept;
 
 struct FrameView {
   uint16_t opcode = 0;

@@ -5,9 +5,14 @@ import {
   OPCODE_GET_INFO,
   OPCODE_GET_LUT,
   OPCODE_GET_STATE,
+  OPCODE_JSON_OR_LOG,
+  OPCODE_REBOOT_ESP32,
+  OPCODE_SEND_JSON,
   OPCODE_SET_STATE,
   buildFrame,
+  decodeUsbJsonOrLog,
   encodePwmLutPayload,
+  encodeUsbJsonPayload,
   packHidOutputReports,
 } from "../src/codec.js";
 import {
@@ -107,6 +112,51 @@ class FakeWebHidPort implements WebHidPortLike {
         );
         this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
         this.emitFrame(buildFrame(OPCODE_GET_LUT, lut, 0xc7));
+      } else if (opcode === OPCODE_REBOOT_ESP32) {
+        const msg = new TextEncoder().encode("Connected with IP Address: 192.0.2.42");
+        const lp = new Uint8Array(2 + msg.length);
+        lp[0] = (msg.length >> 8) & 0xff;
+        lp[1] = msg.length & 0xff;
+        lp.set(msg, 2);
+        this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
+        this.emitFrame(buildFrame(OPCODE_JSON_OR_LOG, lp, 0x03));
+      } else if (opcode === OPCODE_SEND_JSON) {
+        const payload = frame.slice(6, frame.length - 3);
+        const req = JSON.parse(decodeUsbJsonOrLog(payload)) as Record<string, unknown>;
+        this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
+        this.emitFrame(buildFrame(OPCODE_JSON_OR_LOG, payload, 0x10));
+        if (req["deviceId"] === "FAKETOK1") {
+          const ctype = req["commandType"];
+          if (ctype === "QUERY_DEVICE_INFO") {
+            this.emitFrame(
+              buildFrame(
+                OPCODE_JSON_OR_LOG,
+                encodeUsbJsonPayload({
+                  commandId: req["commandId"],
+                  deviceId: "FAKETOK1",
+                  status: "SUCCESS",
+                  swVersion: "3.0.4",
+                  hwVersion: "1.2",
+                  deviceModel: "GLAMP001",
+                }),
+                0x11,
+              ),
+            );
+          } else if (ctype === "SSID_CONNECT" || ctype === "UPDATE") {
+            this.emitFrame(
+              buildFrame(
+                OPCODE_JSON_OR_LOG,
+                encodeUsbJsonPayload({
+                  commandId: req["commandId"],
+                  deviceId: "FAKETOK1",
+                  status: "SUCCESS",
+                  swVersion: "3.0.4",
+                }),
+                0x11,
+              ),
+            );
+          }
+        }
       }
     }
   }
@@ -118,6 +168,10 @@ describe("WebHID Controller & Fail-Closed WebSerial Installer", () => {
     const ctrl = new DLightWebHidController(port);
     await ctrl.connect();
     expect(port.opened).toBe(true);
+
+    // Calling queryEsp32Info before getDeviceInfo exercises auto-discovery of localDeviceId
+    const espInfo = await ctrl.queryEsp32Info();
+    expect(espInfo["swVersion"]).toBe("3.0.4");
 
     const info = await ctrl.getDeviceInfo();
     expect(info.model).toBe("GLAMP001");
@@ -133,6 +187,19 @@ describe("WebHID Controller & Fail-Closed WebSerial Installer", () => {
 
     const lut = await ctrl.getPwmLut();
     expect(lut.entries).toHaveLength(100);
+
+    const wifiAck = await ctrl.provisionWifiOverUsb("LabWifi", "fake-pass");
+    expect(wifiAck["status"]).toBe("SUCCESS");
+
+    const otaAck = await ctrl.triggerUsbOtaUpdate("http://192.0.2.1:8080/fw.bin", "3.0.5");
+    expect(otaAck["status"]).toBe("SUCCESS");
+    const otaAckNoVer = await ctrl.triggerUsbOtaUpdate("http://192.0.2.1:8080/fw2.bin");
+    expect(otaAckNoVer["status"]).toBe("SUCCESS");
+
+    const logs: string[] = [];
+    ctrl.onEsp32Log((line) => logs.push(line));
+    await ctrl.rebootEsp32OverUsb();
+    expect(logs.some((l) => l.includes("192.0.2.42"))).toBe(true);
 
     const touches: number[] = [];
     ctrl.onTouchEvent((f) => {

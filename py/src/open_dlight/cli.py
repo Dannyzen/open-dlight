@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import getpass
 import json
 import signal
 import sys
@@ -11,9 +12,16 @@ from datetime import datetime
 from pathlib import Path
 
 from ._macos_iokit import MacIOKitHIDBackend
-from .codec import OPCODE_ACK, OPCODE_EVENT_STATE, OPCODE_GET_STATE, DLightFrame
+from .codec import (
+    OPCODE_ACK,
+    OPCODE_EVENT_STATE,
+    OPCODE_GET_STATE,
+    OPCODE_JSON_OR_LOG,
+    DLightFrame,
+    decode_usb_json_or_log,
+)
 from .dump_analyzer import extract_esp_app_metadata, parse_esp32_partition_table
-from .installer import BackupBundle
+from .installer import BackupBundle, UsbOtaServer
 from .usb_hid import DLightUsbClient, HIDBackend
 
 
@@ -61,6 +69,13 @@ def format_frame_line(frame: DLightFrame, *, use_color: bool) -> str:
 
     if frame.opcode == OPCODE_ACK:
         return f"[{ts}] ACK   seq=0x{frame.seq:02x} {crc_str}"
+
+    if frame.opcode == OPCODE_JSON_OR_LOG:
+        try:
+            body = decode_usb_json_or_log(frame.payload)
+        except ValueError:
+            body = frame.payload.hex()
+        return f"[{ts}] ESP32 {body}  seq=0x{frame.seq:02x} {crc_str}"
 
     return (
         f"[{ts}] opcode=0x{frame.opcode:04x} len={len(frame.payload)}B "
@@ -125,6 +140,38 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_ver.add_argument("bundle", type=Path)
     p_ver.add_argument("--json", action="store_true")
+
+    p_ujson = sub.add_parser(
+        "usb-json", help="Tunnel a read-only JSON query directly to the ESP32 over USB 0x0741."
+    )
+    p_ujson.add_argument(
+        "--type",
+        default="QUERY_DEVICE_INFO",
+        choices=["QUERY_DEVICE_INFO", "QUERY_DEVICE_STATES"],
+    )
+
+    p_wifi = sub.add_parser(
+        "wifi-provision", help="Provision Wi-Fi over USB 0x0741 without SoftAP factory reset."
+    )
+    p_wifi.add_argument("--ssid", required=True)
+    p_wifi.add_argument(
+        "--password-stdin",
+        action="store_true",
+        help="Read Wi-Fi password from stdin instead of interactive prompt.",
+    )
+
+    p_reb = sub.add_parser(
+        "reboot", help="Reboot internal ESP32 over USB 0x0750 and optionally capture LAN IP."
+    )
+    p_reb.add_argument("--wait-ip", type=float, default=0.0, metavar="SECONDS")
+    p_reb.add_argument("--json", action="store_true")
+
+    p_probe = sub.add_parser(
+        "usb-ota-probe",
+        help="Run a read-only HTTP 404 reachability check via USB 0x0741 UPDATE (0 bytes written).",
+    )
+    p_probe.add_argument("--advertise-host", required=True)
+    p_probe.add_argument("--wait-s", type=float, default=6.0)
 
     return parser
 
@@ -236,6 +283,45 @@ def main(
                     first = f"({entries[0].warm_duty},{entries[0].cool_duty})"
                     last = f"({entries[-1].warm_duty},{entries[-1].cool_duty})"
                     print(f"PWM LUT #{table_id} (100 steps): step1={first} .. step100={last}")
+                return 0
+
+            if cmd_name == "usb-json":
+                reply = dict(client.send_esp32_json(args.type, extra={"commands": []}))
+                reply.pop("deviceId", None)
+                print(json.dumps(reply, indent=2))
+                return 0
+
+            if cmd_name == "wifi-provision":
+                pw = (
+                    sys.stdin.readline().rstrip("\r\n")
+                    if args.password_stdin
+                    else getpass.getpass(f"Wi-Fi password for {args.ssid!r}: ")
+                )
+                res = dict(client.provision_wifi_usb(args.ssid, pw))
+                res.pop("deviceId", None)
+                print(json.dumps(res, indent=2))
+                return 0
+
+            if cmd_name == "reboot":
+                ip = client.reboot_esp32(wait_for_ip_s=float(args.wait_ip))
+                if args.json:
+                    print(json.dumps({"rebooted": True, "ip_address": ip}, indent=2))
+                else:
+                    print(f"ESP32 rebooted (ip={ip or 'not observed within window'})")
+                return 0
+
+            if cmd_name == "usb-ota-probe":
+                with UsbOtaServer(
+                    firmware_bytes=None, advertise_host=str(args.advertise_host)
+                ) as srv:
+                    ack = dict(client.trigger_usb_ota_update(srv.ota_url))
+                    ack.pop("deviceId", None)
+                    time.sleep(max(0.0, float(args.wait_s)))
+                    hits = [
+                        {"client_ip": r.client_ip, "path": r.path, "user_agent": r.user_agent}
+                        for r in srv.requests_seen
+                    ]
+                print(json.dumps({"usb_ack": ack, "http_404_hits": hits}, indent=2))
                 return 0
 
             # Default: monitor mode

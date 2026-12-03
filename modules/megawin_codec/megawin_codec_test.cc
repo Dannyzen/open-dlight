@@ -76,6 +76,33 @@ TEST(MegawinCodecTest, StreamDecoderFlagsCorruptedCrc) {
   EXPECT_FALSE(decoded.crc_valid);
 }
 
+TEST(MegawinCodecTest, LengthPrefixedEsp32TunnelPayloadsRoundTripAndFailClosed) {
+  EXPECT_EQ(kOpcodeCommitPwmLut, static_cast<uint16_t>(0x0715));
+  EXPECT_EQ(kOpcodeGetTouchConfig, static_cast<uint16_t>(0x0730));
+  EXPECT_EQ(kOpcodeSendEsp32Json, static_cast<uint16_t>(0x0741));
+  EXPECT_EQ(kOpcodeEsp32JsonOrLog, static_cast<uint16_t>(0x0742));
+  EXPECT_EQ(kOpcodeRebootEsp32, static_cast<uint16_t>(0x0750));
+
+  constexpr std::array<uint8_t, 4> kJson = {'{', '"', 'a', '}'};
+  std::array<uint8_t, 8> encoded{};
+  const size_t n = EncodeLengthPrefixedPayload(kJson, encoded);
+  EXPECT_EQ(n, static_cast<size_t>(6));
+  EXPECT_EQ(encoded[0], static_cast<uint8_t>(0x00));
+  EXPECT_EQ(encoded[1], static_cast<uint8_t>(0x04));
+
+  std::span<const uint8_t> body{};
+  EXPECT_TRUE(DecodeLengthPrefixedPayload(
+      std::span<const uint8_t>(encoded.data(), n), body));
+  EXPECT_EQ(body.size(), static_cast<size_t>(4));
+  EXPECT_EQ(body[0], static_cast<uint8_t>('{'));
+
+  // Too-small output buffer and truncated input buffer fail closed.
+  std::array<uint8_t, 3> tiny{};
+  EXPECT_EQ(EncodeLengthPrefixedPayload(kJson, tiny), static_cast<size_t>(0));
+  EXPECT_FALSE(DecodeLengthPrefixedPayload(
+      std::span<const uint8_t>(encoded.data(), 3), body));
+}
+
 }  // namespace
 }  // namespace open_dlight::megawin
 

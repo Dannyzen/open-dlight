@@ -28,6 +28,7 @@ interface BrowserHIDDevice {
 }
 
 class BrowserHidAdapter implements WebHidPortLike {
+  private lastTxMs = 0;
   public constructor(private readonly dev: BrowserHIDDevice) {}
   public async open(): Promise<void> {
     if (!this.dev.opened) await this.dev.open();
@@ -36,9 +37,14 @@ class BrowserHidAdapter implements WebHidPortLike {
     if (this.dev.opened) await this.dev.close();
   }
   public async sendReport(reportId: number, data: Uint8Array): Promise<void> {
+    const elapsed = performance.now() - this.lastTxMs;
+    if (elapsed < 8) {
+      await new Promise<void>((r) => setTimeout(r, 8 - elapsed));
+    }
     const copy = new Uint8Array(data.byteLength);
     copy.set(data);
     await this.dev.sendReport(reportId, copy.buffer);
+    this.lastTxMs = performance.now();
   }
   public onInputReport(cb: (reportId: number, data: Uint8Array) => void): void {
     this.dev.addEventListener("inputreport", (ev) => {
@@ -106,6 +112,11 @@ export class DLightStudioApp extends LitElement {
   @state() private declare brightness: number;
   @state() private declare warmth: number;
   @state() private declare deviceInfo: DeviceInfoPayload | null;
+  @state() private declare esp32SwVersion: string;
+  @state() private declare esp32IpAddress: string;
+  @state() private declare wifiSsid: string;
+  @state() private declare wifiPassword: string;
+  @state() private declare otaUrl: string;
   @state() private declare statusLog: string;
   @state() private declare backupReady: boolean;
 
@@ -119,6 +130,11 @@ export class DLightStudioApp extends LitElement {
     this.brightness = 50;
     this.warmth = 50;
     this.deviceInfo = null;
+    this.esp32SwVersion = "";
+    this.esp32IpAddress = "";
+    this.wifiSsid = "";
+    this.wifiPassword = "";
+    this.otaUrl = "";
     this.statusLog = "Ready. Leave 24V unplugged unless using an ADuM3160 USB isolator.";
     this.backupReady = false;
   }
@@ -203,15 +219,42 @@ export class DLightStudioApp extends LitElement {
       if (frame.brightness !== null) this.brightness = frame.brightness;
       if (frame.colorTempRaw !== null) this.warmth = frame.colorTempRaw;
     });
+    ctrl.onEsp32Log((text) => {
+      const prefix = "Connected with IP Address:";
+      if (text.includes(prefix)) {
+        this.esp32IpAddress = text.split(prefix)[1]?.trim() ?? "";
+      }
+    });
     await ctrl.connect();
     this.controller = ctrl;
     this.connected = true;
     this.deviceInfo = await ctrl.getDeviceInfo();
+    const espInfo = await ctrl.queryEsp32Info();
+    this.esp32SwVersion = String(espInfo["swVersion"] ?? "");
     const st = await ctrl.getState();
     this.power = st.power ?? false;
     this.brightness = st.brightness ?? 50;
     this.warmth = st.colorTempRaw ?? 50;
-    this.statusLog = `Connected to ${this.deviceInfo.model} (${this.deviceInfo.serial})`;
+    this.statusLog = `Connected to ${this.deviceInfo.model} (ESP32 SW ${this.esp32SwVersion || "unknown"})`;
+  }
+
+  private async provisionWifi(): Promise<void> {
+    if (!this.controller || !this.wifiSsid) return;
+    const ack = await this.controller.provisionWifiOverUsb(this.wifiSsid, this.wifiPassword);
+    this.wifiPassword = "";
+    this.statusLog = `USB Wi-Fi provision (${this.wifiSsid}): ${String(ack["status"] ?? "SENT")}`;
+  }
+
+  private async rebootEsp32(): Promise<void> {
+    if (!this.controller) return;
+    await this.controller.rebootEsp32OverUsb();
+    this.statusLog = "ESP32 rebooting over USB (0x0750)... awaiting Wi-Fi DHCP IP on 0x0742.";
+  }
+
+  private async triggerUsbOta(): Promise<void> {
+    if (!this.controller || !this.otaUrl) return;
+    const ack = await this.controller.triggerUsbOtaUpdate(this.otaUrl);
+    this.statusLog = `USB Dual-OTA (ota_1) UPDATE response: ${String(ack["status"] ?? "SENT")}`;
   }
 
   private async updateLamp(patch: {
@@ -279,7 +322,54 @@ export class DLightStudioApp extends LitElement {
       </div>
 
       <div class="card">
-        <h2>2. Repeatable Pigweed Firmware Installer (WebSerial / esptool-js)</h2>
+        <h2>2. Zero-SoftAP USB Wi-Fi &amp; Screwdriver-Free Dual-OTA (0x0741 / 0x0750)</h2>
+        <p>
+          Talks directly to the internal ESP32 over 5V USB power alone—no pinhole reset,
+          no SoftAP switching, and Dual-OTA writes exclusively to inactive <code>ota_1</code>
+          while keeping stock Google <code>ota_0</code> intact.
+          ${this.esp32IpAddress ? html`<strong>Live LAN IP:</strong> <code>${this.esp32IpAddress}</code>` : null}
+        </p>
+        <div class="row">
+          <input
+            type="text"
+            placeholder="Wi-Fi SSID"
+            .value=${this.wifiSsid}
+            @input=${(e: Event) => {
+              this.wifiSsid = (e.target as HTMLInputElement).value;
+            }}
+          />
+          <input
+            type="password"
+            placeholder="Wi-Fi Password"
+            .value=${this.wifiPassword}
+            @input=${(e: Event) => {
+              this.wifiPassword = (e.target as HTMLInputElement).value;
+            }}
+          />
+          <button ?disabled=${!this.connected || !this.wifiSsid} @click=${() => void this.provisionWifi()}>
+            Provision Wi-Fi Over USB
+          </button>
+          <button ?disabled=${!this.connected} @click=${() => void this.rebootEsp32()}>
+            Reboot ESP32 &amp; Read IP
+          </button>
+        </div>
+        <div class="row">
+          <input
+            type="url"
+            placeholder="http://host:port/open_dlight_ota.bin"
+            .value=${this.otaUrl}
+            @input=${(e: Event) => {
+              this.otaUrl = (e.target as HTMLInputElement).value;
+            }}
+          />
+          <button ?disabled=${!this.connected || !this.otaUrl} @click=${() => void this.triggerUsbOta()}>
+            Trigger Dual-OTA (ota_1) Over USB
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>3. Hardware Bootloader Backup &amp; Recovery (WebSerial / esptool-js)</h2>
         <p>
           Fail-closed contract: flashing is locked until a verified
           <code>${EXPECTED_FLASH_SIZE_BYTES}</code>-byte (4 MiB) factory backup is saved.

@@ -33,3 +33,18 @@ Feature: Google dLight 0x55AA USB HID Byte-Stream Protocol
     Given a 100-entry table of (warm_u16, cool_u16) PWM duty pairs for table index 1
     When encoded as a 401-byte 0x0713/0x0714 payload and decoded back
     Then all 100 (warm_u16, cool_u16) entries match identically
+
+  Scenario: Tunneling JSON commands directly to the ESP32 over USB HID (0x0741 / 0x0742)
+    Given a connected lamp whose 0x0701 5th string holds its internal local_device_id
+    When the client invokes send_esp32_json with commandType "QUERY_DEVICE_INFO"
+    Then a 0x0741 frame is sent with a 2-byte big-endian length prefix and 16-byte paced HID chunks
+    And the client skips the first 0x0742 request echo frame
+    And returns the second 0x0742 JSON response containing swVersion and hwVersion
+    And serialized public DeviceInfo dicts continue to omit local_device_id by default
+
+  Scenario: Rebooting the ESP32 over USB (0x0750) and capturing its assigned LAN IP (0x0742)
+    Given a connected lamp on 5V USB power
+    When the client invokes reboot_esp32 with wait_for_ip_s > 0
+    Then a 0x0750 frame is acknowledged with 0x07AC
+    And when a subsequent 0x0742 frame arrives containing "Connected with IP Address: 192.0.2.42"
+    Then reboot_esp32 returns "192.0.2.42"

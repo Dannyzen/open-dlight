@@ -3,19 +3,24 @@
 from __future__ import annotations
 
 import hashlib
+import http.server
 import io
 import json
+import socketserver
 import tarfile
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Protocol, Self
 
 from .codec import DeviceInfoPayload, PwmLutEntry
+from .dump_analyzer import EspAppMetadata, extract_esp_app_metadata
 
 EXPECTED_FLASH_SIZE_BYTES = 4 * 1024 * 1024  # 4 MiB (0x400000)
 OFFSET_PARTITION_TABLE = 0x00008000
 OFFSET_OTA0_APP = 0x00020000
+ESP_IMAGE_MAGIC_BYTE = 0xE9
 
 
 class BackupVerificationError(RuntimeError):
@@ -233,3 +238,104 @@ class RepeatableInstaller:
             )
         self._backend.write_flash_regions([(0x00000000, flash_bytes)])
         return manifest
+
+
+def validate_esp_idf_ota_image(image_bytes: bytes) -> EspAppMetadata:
+    """Validate ESP-IDF app header (0xE9 magic + esp_app_desc_t) before serving OTA."""
+    if not image_bytes or image_bytes[0] != ESP_IMAGE_MAGIC_BYTE:
+        raise BackupVerificationError("Invalid ESP32 OTA binary: missing 0xE9 image magic byte")
+    meta = extract_esp_app_metadata(image_bytes)
+    if meta is None:
+        raise BackupVerificationError("Invalid ESP32 OTA binary: missing esp_app_desc_t descriptor")
+    return meta
+
+
+@dataclass(frozen=True, slots=True)
+class OtaHttpRequestRecord:
+    """Recorded incoming HTTP request from the lamp's ESP32 OTA client."""
+
+    client_ip: str
+    path: str
+    user_agent: str
+
+
+class _ReusableTcpServer(socketserver.TCPServer):
+    allow_reuse_address = True
+
+
+class UsbOtaServer:
+    """Local HTTP server for zero-byte 404 reachability probes or consented Dual-OTA."""
+
+    def __init__(
+        self,
+        *,
+        firmware_bytes: bytes | None,
+        advertise_host: str,
+        bind_host: str | None = None,
+        bind_port: int = 0,
+        consent_acknowledged: bool = False,
+    ) -> None:
+        if firmware_bytes is not None:
+            if not consent_acknowledged:
+                raise BackupVerificationError(
+                    "Refusing to stage live OTA binary without explicit user consent"
+                )
+            self.app_metadata: EspAppMetadata | None = validate_esp_idf_ota_image(firmware_bytes)
+        else:
+            self.app_metadata = None
+
+        self._firmware = firmware_bytes
+        self._advertise_host = advertise_host
+        self._bind_host = bind_host if bind_host is not None else advertise_host
+        self._bind_port = bind_port
+        self.requests_seen: list[OtaHttpRequestRecord] = []
+        self._httpd: _ReusableTcpServer | None = None
+        self._thread: threading.Thread | None = None
+
+    @property
+    def ota_url(self) -> str:
+        if self._httpd is None:
+            raise RuntimeError("UsbOtaServer is not running")
+        port = int(self._httpd.server_address[1])
+        suffix = "probe-404.bin" if self._firmware is None else "open_dlight_ota.bin"
+        return f"http://{self._advertise_host}:{port}/{suffix}"
+
+    def __enter__(self) -> Self:
+        records = self.requests_seen
+        fw = self._firmware
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                records.append(
+                    OtaHttpRequestRecord(
+                        client_ip=str(self.client_address[0]),
+                        path=self.path,
+                        user_agent=str(self.headers.get("User-Agent", "")),
+                    )
+                )
+                if fw is None:
+                    self.send_response(404, "Not Found")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                self.send_response(200, "OK")
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(fw)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(fw)
+
+            def log_message(self, _format: str, *_args: object) -> None:
+                return
+
+        self._httpd = _ReusableTcpServer((self._bind_host, self._bind_port), Handler)
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        if self._httpd is not None:
+            self._httpd.shutdown()
+            self._httpd.server_close()
+            self._httpd = None

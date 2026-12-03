@@ -5,10 +5,16 @@ import {
   OPCODE_EVENT_STATE,
   OPCODE_GET_INFO,
   OPCODE_GET_STATE,
+  OPCODE_JSON_OR_LOG,
+  OPCODE_REBOOT_ESP32,
+  OPCODE_SEND_JSON,
   OPCODE_SET_LUT,
   buildFrame,
   crc16Xmodem,
+  decodeUsbJsonOrLog,
   encodePwmLutPayload,
+  encodeUsbJsonPayload,
+  extractLocalDeviceId,
   packHidOutputReports,
   parseDeviceInfo,
   parsePwmLutPayload,
@@ -101,6 +107,18 @@ describe("0x55AA TypeScript Codec", () => {
     expect(info.model).toBe("GLAMP001");
     expect(info.macAddress).toBe("00:11:22:33:44:55");
     expect(JSON.stringify(info)).not.toContain("FAKETOK1");
+    expect(extractLocalDeviceId(payload)).toBe("FAKETOK1");
+
+    expect(OPCODE_SEND_JSON).toBe(0x0741);
+    expect(OPCODE_JSON_OR_LOG).toBe(0x0742);
+    expect(OPCODE_REBOOT_ESP32).toBe(0x0750);
+
+    const usbJson = encodeUsbJsonPayload({ commandType: "QUERY_DEVICE_INFO" });
+    expect(decodeUsbJsonOrLog(usbJson)).toBe('{"commandType":"QUERY_DEVICE_INFO"}');
+    expect(() => decodeUsbJsonOrLog(new Uint8Array([0x00]))).toThrow(/Truncated/);
+    expect(() => decodeUsbJsonOrLog(new Uint8Array([0x00, 0x10, 0x41]))).toThrow(
+      /Truncated/,
+    );
 
     expect(() => parseDeviceInfo(new Uint8Array([1, 2]))).toThrow(/short/);
     expect(() =>

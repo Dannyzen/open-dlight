@@ -36,6 +36,34 @@ size_t EncodeFrame(uint16_t opcode,
   return total_len;
 }
 
+size_t EncodeLengthPrefixedPayload(std::span<const uint8_t> body,
+                                   std::span<uint8_t> out) noexcept {
+  const size_t total = 2U + body.size();
+  if (body.size() > 0xFFFFU || out.size() < total) {
+    return 0U;
+  }
+  out[0] = static_cast<uint8_t>((body.size() >> 8U) & 0xFFU);
+  out[1] = static_cast<uint8_t>(body.size() & 0xFFU);
+  if (!body.empty()) {
+    std::copy(body.begin(), body.end(), out.begin() + 2);
+  }
+  return total;
+}
+
+bool DecodeLengthPrefixedPayload(std::span<const uint8_t> payload,
+                                 std::span<const uint8_t>& out_body) noexcept {
+  if (payload.size() < 2U) {
+    return false;
+  }
+  const size_t declared =
+      (static_cast<size_t>(payload[0]) << 8U) | static_cast<size_t>(payload[1]);
+  if (payload.size() < 2U + declared) {
+    return false;
+  }
+  out_body = payload.subspan(2U, declared);
+  return true;
+}
+
 void StreamDecoder::ShiftBuffer(size_t count) noexcept {
   if (count >= len_) {
     len_ = 0U;

@@ -17,6 +17,8 @@ from open_dlight.installer import (
     BackupVerificationError,
     InMemoryFlasherBackend,
     RepeatableInstaller,
+    UsbOtaServer,
+    validate_esp_idf_ota_image,
 )
 
 
@@ -200,3 +202,62 @@ def test_esp32_partition_table_analyzer() -> None:
         compile_date="Oct 12 2021",
         compile_time="08:00:00",
     )
+
+
+def test_screwdriver_free_usb_ota_validation_and_http_probe() -> None:
+    import http.client
+    from urllib.parse import urlparse
+
+    # Rejects empty / non-ESP-IDF magic (0xE9) or missing esp_app_desc_t
+    with pytest.raises(BackupVerificationError, match="0xE9"):
+        validate_esp_idf_ota_image(b"NOT_AN_ESP32_IMAGE")
+
+    bad_desc = bytearray(256)
+    bad_desc[0] = 0xE9
+    with pytest.raises(BackupVerificationError, match="esp_app_desc_t"):
+        validate_esp_idf_ota_image(bytes(bad_desc))
+
+    valid_fw = bytearray(512)
+    valid_fw[0] = 0xE9
+    valid_fw[0x20:0x24] = (0xABCD5432).to_bytes(4, "little")
+    valid_fw[0x30:0x36] = b"0.2.0\x00"
+    valid_fw[0x50:0x5C] = b"open_dlight\x00"
+    valid_fw[0x70:0x79] = b"09:00:00\x00"
+    valid_fw[0x80:0x8C] = b"Dec 03 2026\x00"
+    valid_fw[0x90:0x98] = b"v5.3.1\x00\x00"
+    meta = validate_esp_idf_ota_image(bytes(valid_fw))
+    assert meta.project_name == "open_dlight"
+
+    # Probe-only server returns HTTP 404 with 0 bytes while recording client User-Agent
+    with UsbOtaServer(firmware_bytes=None, advertise_host="127.0.0.1") as probe_srv:
+        parsed = urlparse(probe_srv.ota_url)
+        conn = http.client.HTTPConnection("127.0.0.1", parsed.port or 80, timeout=2.0)
+        conn.request("GET", parsed.path, headers={"User-Agent": "ESP32 HTTP Client/1.0"})
+        resp = conn.getresponse()
+        assert resp.status == 404
+        assert resp.read() == b""
+        conn.close()
+        assert len(probe_srv.requests_seen) == 1
+        assert probe_srv.requests_seen[0].user_agent == "ESP32 HTTP Client/1.0"
+
+    # Consent check fails closed if consent_acknowledged is False
+    with pytest.raises(BackupVerificationError, match="consent"):
+        UsbOtaServer(
+            firmware_bytes=bytes(valid_fw),
+            advertise_host="127.0.0.1",
+            consent_acknowledged=False,
+        )
+
+    # Consented firmware server validates image and serves exact bytes
+    with UsbOtaServer(
+        firmware_bytes=bytes(valid_fw),
+        advertise_host="127.0.0.1",
+        consent_acknowledged=True,
+    ) as fw_srv:
+        parsed_fw = urlparse(fw_srv.ota_url)
+        conn_fw = http.client.HTTPConnection("127.0.0.1", parsed_fw.port or 80, timeout=2.0)
+        conn_fw.request("GET", parsed_fw.path)
+        resp_fw = conn_fw.getresponse()
+        assert resp_fw.status == 200
+        assert resp_fw.read() == bytes(valid_fw)
+        conn_fw.close()

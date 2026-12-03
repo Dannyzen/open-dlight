@@ -13,12 +13,17 @@ from open_dlight.codec import (
     OPCODE_GET_INFO,
     OPCODE_GET_LUT,
     OPCODE_GET_STATE,
+    OPCODE_JSON_OR_LOG,
+    OPCODE_REBOOT_ESP32,
+    OPCODE_SEND_JSON,
     OPCODE_SET_LUT,
     OPCODE_SET_STATE,
     DeviceInfoPayload,
     PwmLutEntry,
     build_frame,
+    decode_usb_json_or_log,
     encode_pwm_lut_payload,
+    encode_usb_json_payload,
     pack_hid_output_reports,
 )
 from open_dlight.installer import EXPECTED_FLASH_SIZE_BYTES, BackupBundle
@@ -63,6 +68,56 @@ def _make_mock_lamp() -> MockHIDBackend:
                 build_frame(OPCODE_ACK, b"", seq),
                 build_frame(OPCODE_GET_LUT, lut_payload, 0xC7),
             ]
+        if opcode == OPCODE_REBOOT_ESP32:
+            ip_msg = b"Connected with IP Address: 192.0.2.42"
+            ip_payload = len(ip_msg).to_bytes(2, "big") + ip_msg
+            return [
+                build_frame(OPCODE_ACK, b"", seq),
+                build_frame(OPCODE_JSON_OR_LOG, ip_payload, 0x03),
+            ]
+        if opcode == OPCODE_SEND_JSON:
+            req_txt = decode_usb_json_or_log(payload)
+            req = json.loads(req_txt)
+            frames = [
+                build_frame(OPCODE_ACK, b"", seq),
+                build_frame(OPCODE_JSON_OR_LOG, payload, 0x10),
+            ]
+            if req.get("deviceId") != "FAKETOK1":
+                return frames
+            ctype = req.get("commandType")
+            resp: dict[str, object] | None = None
+            if ctype == "QUERY_DEVICE_INFO":
+                resp = {
+                    "commandId": req["commandId"],
+                    "deviceId": "FAKETOK1",
+                    "status": "SUCCESS",
+                    "swVersion": "3.0.4",
+                    "hwVersion": "1.2",
+                    "deviceModel": "GLAMP001",
+                }
+            elif ctype == "QUERY_DEVICE_STATES":
+                resp = {
+                    "commandId": req["commandId"],
+                    "deviceId": "FAKETOK1",
+                    "status": "SUCCESS",
+                    "states": {"on": False, "brightness": 50, "color": {"temperature": 3500}},
+                }
+            elif ctype == "SSID_CONNECT":
+                resp = {
+                    "commandId": req["commandId"],
+                    "deviceId": "FAKETOK1",
+                    "status": "SUCCESS" if req.get("ssid") else "FAILED",
+                }
+            elif ctype == "UPDATE":
+                resp = {
+                    "commandId": req["commandId"],
+                    "deviceId": "FAKETOK1",
+                    "status": "SUCCESS" if req.get("url") else "FAILED",
+                    "swVersion": "3.0.4",
+                }
+            if resp is not None:
+                frames.append(build_frame(OPCODE_JSON_OR_LOG, encode_usb_json_payload(resp), 0x11))
+            return frames
         return []
 
     backend.set_responder(responder)
@@ -71,6 +126,7 @@ def _make_mock_lamp() -> MockHIDBackend:
 
 def test_usb_client_off_safe_staging_and_cli_commands(
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
     mock = _make_mock_lamp()
@@ -131,11 +187,17 @@ def test_usb_client_off_safe_staging_and_cli_commands(
     assert main(["verify-backup", str(bpath)]) == 0
     assert "VERIFIED OK" in capsys.readouterr().out
 
-    # Enqueue a spontaneous touch event for monitor mode
+    # Enqueue a spontaneous touch event and ESP32 log event for monitor mode
     for rid, rbytes in pack_hid_output_reports(build_frame(0x0712, bytes([1, 50, 90]), seq=0x22)):
         mock.enqueue_input_report(rid, rbytes)
+    for rid, rbytes in pack_hid_output_reports(
+        build_frame(OPCODE_JSON_OR_LOG, b"\x00\x05hello", seq=0x23)
+    ):
+        mock.enqueue_input_report(rid, rbytes)
     assert main(["monitor", "--duration", "0.05"], hid_backend=mock) == 0
-    assert "TOUCH" in capsys.readouterr().out
+    mon_out = capsys.readouterr().out
+    assert "TOUCH" in mon_out
+    assert "ESP32 hello" in mon_out
 
     # Test analyze-dump CLI subcommand
     dump_file = tmp_path / "fake.bin"
@@ -154,6 +216,45 @@ def test_usb_client_off_safe_staging_and_cli_commands(
 
     assert main(["analyze-dump", str(dump_file)]) == 0
     assert "ota_0" in capsys.readouterr().out
+
+    # Test USB-to-ESP32 JSON tunnel (0x0741 / 0x0742) & reboot (0x0750)
+    esp_info = client.query_esp32_info()
+    assert esp_info["swVersion"] == "3.0.4"
+    esp_states = client.query_esp32_states()
+    assert esp_states["status"] == "SUCCESS"
+    wifi_res = client.provision_wifi_usb("TestLab", "fake-pass")
+    assert wifi_res["status"] == "SUCCESS"
+    ota_res = client.trigger_usb_ota_update("http://192.0.2.1:8080/fw.bin", sw_version="3.0.5")
+    assert ota_res["status"] == "SUCCESS"
+    assert client.reboot_esp32(wait_for_ip_s=0.1) == "192.0.2.42"
+
+    assert main(["usb-json", "--type", "QUERY_DEVICE_INFO"], hid_backend=mock) == 0
+    usb_json_out = capsys.readouterr().out
+    assert "3.0.4" in usb_json_out
+    assert "FAKETOK1" not in usb_json_out  # Redacted in public CLI output!
+
+    assert main(["reboot", "--wait-ip", "0.1", "--json"], hid_backend=mock) == 0
+    assert "192.0.2.42" in capsys.readouterr().out
+    assert main(["reboot"], hid_backend=mock) == 0
+    assert "ESP32 rebooted" in capsys.readouterr().out
+
+    import io
+
+    monkeypatch.setattr("sys.stdin", io.StringIO("fake-stdin-pass\n"))
+    assert main(["wifi-provision", "--ssid", "LabNet", "--password-stdin"], hid_backend=mock) == 0
+    assert '"status": "SUCCESS"' in capsys.readouterr().out
+
+    with pytest.raises(TimeoutError, match="ESP32 0x0742"):
+        client.send_esp32_json("BOGUS_UNKNOWN_CMD", timeout_s=0.05)
+
+    assert (
+        main(
+            ["usb-ota-probe", "--advertise-host", "127.0.0.1", "--wait-s", "0.02"],
+            hid_backend=mock,
+        )
+        == 0
+    )
+    assert '"status": "SUCCESS"' in capsys.readouterr().out
 
     # Test timeout and chunk callback on unresponsive mock
     silent_mock = MockHIDBackend()
