@@ -1,0 +1,47 @@
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@com_google_protobuf//bazel:proto_library.bzl", "proto_library")
+load(
+    "@pigweed//pw_protobuf_compiler:pw_proto_library.bzl",
+    "nanopb_proto_library",
+    "nanopb_rpc_proto_library",
+    "pw_proto_filegroup",
+    "pwpb_proto_library",
+    "pwpb_rpc_proto_library",
+)
+
+package(default_visibility = ["//visibility:public"])
+
+pw_proto_filegroup(
+    name = "dlight_proto_and_options",
+    srcs = ["dlight.proto"],
+    options_files = ["dlight.options"],
+)
+
+proto_library(
+    name = "dlight_proto",
+    srcs = [":dlight_proto_and_options"],
+)
+
+pwpb_proto_library(
+    name = "dlight_pwpb",
+    deps = [":dlight_proto"],
+)
+
+pwpb_rpc_proto_library(
+    name = "dlight_pwpb_rpc",
+    pwpb_proto_library_deps = [":dlight_pwpb"],
+    deps = [":dlight_proto"],
+)
+
+nanopb_proto_library(
+    name = "dlight_nanopb",
+    deps = [":dlight_proto"],
+)
+
+nanopb_rpc_proto_library(
+    name = "dlight_nanopb_rpc",
+    nanopb_proto_library_deps = [":dlight_nanopb"],
+    deps = [":dlight_proto"],
+)

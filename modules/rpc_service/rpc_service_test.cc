@@ -1,0 +1,72 @@
+// Copyright 2026 The open-dlight Authors
+// SPDX-License-Identifier: Apache-2.0
+
+#include "modules/rpc_service/rpc_service.h"
+
+#include <array>
+#include <vector>
+
+#include "modules/test_support/unit_test.h"
+
+namespace open_dlight::rpc {
+namespace {
+
+class CaptureSink final : public MegawinTxSink {
+ public:
+  bool SendMegawinFrame(std::span<const uint8_t> frame) noexcept override {
+    sent.assign(frame.begin(), frame.end());
+    return true;
+  }
+  std::vector<uint8_t> sent;
+};
+
+TEST(RpcServiceTest, HostSetStateEmitsAtomicMegawinSetFrame) {
+  CaptureSink sink;
+  DLightCoordinator coord(&sink);
+
+  lighting::StatePatch patch{};
+  patch.has_on = false;  // Keep off!
+  patch.has_brightness = true;
+  patch.brightness_pct = 40;
+  patch.has_kelvin = true;
+  patch.color_temp_kelvin = 3000;
+
+  const auto& st = coord.SetStateFromHost(patch);
+  EXPECT_FALSE(st.on);
+  EXPECT_EQ(st.brightness_pct, static_cast<uint8_t>(40));
+  EXPECT_EQ(sink.sent.size(), static_cast<size_t>(12));
+  EXPECT_EQ(sink.sent[4], static_cast<uint8_t>(0x07));
+  EXPECT_EQ(sink.sent[5], static_cast<uint8_t>(0x10));
+  EXPECT_EQ(sink.sent[6], static_cast<uint8_t>(0x00));  // Still OFF
+  EXPECT_EQ(sink.sent[8], static_cast<uint8_t>(40));
+}
+
+TEST(RpcServiceTest, MegawinTouchPacketUpdatesCoordinatorState) {
+  CaptureSink sink;
+  DLightCoordinator coord(&sink);
+
+  // Valid hardware touch frame: 55 aa 00 08 07 12 01 46 22 49 a8 cf
+  constexpr std::array<uint8_t, 12> kTouch = {
+      0x55, 0xAA, 0x00, 0x08, 0x07, 0x12, 0x01, 0x46, 0x22, 0x49, 0xA8, 0xCF};
+  EXPECT_TRUE(coord.OnMegawinRxBytes(kTouch));
+  EXPECT_TRUE(coord.state().on);
+  EXPECT_EQ(coord.state().slider_0_100, static_cast<uint8_t>(0x46));
+  EXPECT_EQ(coord.state().brightness_pct, static_cast<uint8_t>(0x22));
+}
+
+}  // namespace
+}  // namespace open_dlight::rpc
+
+#ifdef OPEN_DLIGHT_STANDALONE_TEST
+int main() {
+  for (const auto& tc : ::open_dlight::test_detail::Registry()) {
+    tc.fn();
+  }
+  if (::open_dlight::test_detail::Failures() > 0) {
+    return 1;
+  }
+  std::printf("PASSED %zu C++20 RpcService tests\n",
+              ::open_dlight::test_detail::Registry().size());
+  return 0;
+}
+#endif

@@ -1,0 +1,12 @@
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@rules_cc//cc:cc_binary.bzl", "cc_binary")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_binary(
+    name = "simulator",
+    srcs = ["main.cc"],
+    deps = ["//modules/rpc_service"],
+)

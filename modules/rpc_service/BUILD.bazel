@@ -1,0 +1,27 @@
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@pigweed//pw_unit_test:pw_cc_test.bzl", "pw_cc_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "rpc_service",
+    srcs = ["rpc_service.cc"],
+    hdrs = ["rpc_service.h"],
+    deps = [
+        "//modules/lighting_engine",
+        "//modules/megawin_codec",
+        "//proto/dlight/v1:dlight_pwpb_rpc",
+    ],
+)
+
+pw_cc_test(
+    name = "rpc_service_test",
+    srcs = [
+        "rpc_service_test.cc",
+        "//modules/test_support:unit_test.h",
+    ],
+    deps = [":rpc_service"],
+)

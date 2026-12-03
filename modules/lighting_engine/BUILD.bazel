@@ -1,0 +1,22 @@
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+
+load("@pigweed//pw_unit_test:pw_cc_test.bzl", "pw_cc_test")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
+
+package(default_visibility = ["//visibility:public"])
+
+cc_library(
+    name = "lighting_engine",
+    srcs = ["lighting_engine.cc"],
+    hdrs = ["lighting_engine.h"],
+)
+
+pw_cc_test(
+    name = "lighting_engine_test",
+    srcs = [
+        "lighting_engine_test.cc",
+        "//modules/test_support:unit_test.h",
+    ],
+    deps = [":lighting_engine"],
+)

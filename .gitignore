@@ -1,7 +1,30 @@
+# Bazel / Bazelisk
+/bazel-*
+/.cache/
 
-# Beads / Dolt files (added by bd init)
-.dolt/
-*.db
-.beads-credential-key
-.beads/proxieddb/
-*.gate.lock*
+# Python / uv
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+py/.venv/
+py/dist/
+py/.coverage
+py/coverage.json
+
+# Node / pnpm / Vite / Vitest
+node_modules/
+web/node_modules/
+web/dist/
+web/coverage/
+
+# Hardware backups & firmware dumps (never commit unit-specific flash dumps/keys)
+*.dlight-backup.tar.gz
+*.bin
+*.elf
+*.uf2
+
+# OS
+.DS_Store

@@ -1,0 +1,242 @@
+"""Command-line interface for open-dlight (`info`, `state`, `set`, `lut`, `monitor`)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import signal
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+from ._macos_iokit import MacIOKitHIDBackend
+from .codec import OPCODE_ACK, OPCODE_EVENT_STATE, OPCODE_GET_STATE, DLightFrame
+from .dump_analyzer import parse_esp32_partition_table
+from .usb_hid import DLightUsbClient, HIDBackend
+
+
+def _bar(value: int, width: int = 16) -> str:
+    clamped = max(0, min(100, value))
+    filled = round((clamped / 100) * width)
+    return "█" * filled + "░" * (width - filled)
+
+
+def format_frame_line(frame: DLightFrame, *, use_color: bool) -> str:
+    ts = datetime.now().strftime("%H:%M:%S.%f")[:-3]
+    crc_tag = "OK" if frame.crc_valid else f"BAD(exp=0x{frame.crc_computed:04x})"
+    crc_str = (
+        (f"\033[32mCRC:{crc_tag}\033[0m" if frame.crc_valid else f"\033[31;1mCRC:{crc_tag}\033[0m")
+        if use_color
+        else f"CRC:{crc_tag}"
+    )
+
+    if (
+        frame.opcode in (OPCODE_GET_STATE, OPCODE_EVENT_STATE)
+        and frame.power is not None
+        and frame.brightness is not None
+        and frame.color_temp_raw is not None
+    ):
+        kind = "STATE" if frame.opcode == OPCODE_GET_STATE else "TOUCH"
+        pwr_str = (
+            ("\033[42;30;1m  ON  \033[0m" if frame.power else "\033[100;37m OFF  \033[0m")
+            if use_color
+            else ("[ ON  ]" if frame.power else "[ OFF ]")
+        )
+        bri_bar = (
+            f"\033[33m{_bar(frame.brightness)}\033[0m" if use_color else _bar(frame.brightness)
+        )
+        tmp_bar = (
+            f"\033[36m{_bar(frame.color_temp_raw)}\033[0m"
+            if use_color
+            else _bar(frame.color_temp_raw)
+        )
+        return (
+            f"[{ts}] {kind:5s} {pwr_str}  "
+            f"Bright [{bri_bar}] {frame.brightness:3d}%  "
+            f"Temp [{tmp_bar}] {frame.color_temp_raw:3d}/100  "
+            f"seq=0x{frame.seq:02x} {crc_str}"
+        )
+
+    if frame.opcode == OPCODE_ACK:
+        return f"[{ts}] ACK   seq=0x{frame.seq:02x} {crc_str}"
+
+    return (
+        f"[{ts}] opcode=0x{frame.opcode:04x} len={len(frame.payload)}B "
+        f"seq=0x{frame.seq:02x} {crc_str}"
+    )
+
+
+def format_frame_json(frame: DLightFrame) -> str:
+    return json.dumps(
+        {
+            "ts": time.time(),
+            "opcode": f"0x{frame.opcode:04x}",
+            "power": frame.power,
+            "brightness_pct": frame.brightness,
+            "color_temp_raw": frame.color_temp_raw,
+            "seq": frame.seq,
+            "crc_valid": frame.crc_valid,
+            "raw_hex": frame.raw.hex(),
+        },
+        separators=(",", ":"),
+    )
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="open-dlight",
+        description="Open USB HID + Pigweed firmware toolkit for Google dLight (GED7).",
+    )
+    sub = parser.add_subparsers(dest="subcmd")
+
+    p_info = sub.add_parser("info", help="Query 0x0701 factory identity over USB.")
+    p_info.add_argument("--json", action="store_true")
+
+    p_state = sub.add_parser("state", help="Query 0x0711 current lamp state over USB.")
+    p_state.add_argument("--json", action="store_true")
+
+    p_set = sub.add_parser("set", help="Set power, brightness, and/or warmth (off-safe).")
+    pwr = p_set.add_mutually_exclusive_group()
+    pwr.add_argument("--on", action="store_true")
+    pwr.add_argument("--off", action="store_true")
+    p_set.add_argument("--bright", type=int, default=None, metavar="0..100")
+    p_set.add_argument("--temp", type=int, default=None, metavar="0..100")
+    p_set.add_argument("--json", action="store_true")
+
+    p_lut = sub.add_parser("lut", help="Read 0x0714 100-step 16-bit PWM LUT over USB.")
+    p_lut.add_argument("--table", type=int, default=1)
+    p_lut.add_argument("--json", action="store_true")
+
+    p_mon = sub.add_parser("monitor", help="Stream live touch & state telemetry.")
+    p_mon.add_argument("--duration", type=float, default=None)
+    p_mon.add_argument("--raw-chunks", action="store_true")
+    p_mon.add_argument("--json", action="store_true")
+
+    p_dump = sub.add_parser(
+        "analyze-dump", help="Inspect ESP32 partition table in a 4 MiB flash backup."
+    )
+    p_dump.add_argument("image", type=Path)
+    p_dump.add_argument("--json", action="store_true")
+
+    return parser
+
+
+def main(
+    argv: list[str] | None = None,
+    *,
+    hid_backend: HIDBackend | None = None,
+) -> int:
+    args = build_parser().parse_args(argv)
+    cmd_name = args.subcmd or "monitor"
+
+    if cmd_name == "analyze-dump":
+        data = Path(args.image).read_bytes()
+        parts = parse_esp32_partition_table(data)
+        if args.json:
+            print(json.dumps({"partitions": [p.to_dict() for p in parts]}, indent=2))
+        else:
+            for p in parts:
+                print(
+                    f"{p.label:14s} type=0x{p.part_type:02x} sub=0x{p.subtype:02x} "
+                    f"offset=0x{p.offset:06x} size={p.size}B"
+                )
+        return 0
+
+    backend: HIDBackend = hid_backend if hid_backend is not None else MacIOKitHIDBackend()
+    use_color = sys.stdout.isatty() and not getattr(args, "json", False)
+
+    try:
+        with backend as active:
+            client = DLightUsbClient(active)
+            if cmd_name == "info":
+                info = client.get_device_info()
+                if args.json:
+                    print(json.dumps(info.to_public_dict(), indent=2))
+                else:
+                    print(f"Manufacturer : {info.manufacturer}")
+                    print(f"Model        : {info.model}")
+                    print(f"Serial       : {info.serial}")
+                    print(f"Device ID    : {info.device_id}  (SoftAP: GLAMP_{info.device_id})")
+                    print(f"Wi-Fi MAC    : {info.mac_address}")
+                    print(f"FW/HW Header : {info.header_hex}")
+                return 0
+
+            if cmd_name == "state":
+                st = client.get_state()
+                print(
+                    format_frame_json(st)
+                    if args.json
+                    else format_frame_line(st, use_color=use_color)
+                )
+                return 0
+
+            if cmd_name == "set":
+                pwr_val: bool | None = True if args.on else (False if args.off else None)
+                updated = client.set_state(
+                    power=pwr_val,
+                    brightness=args.bright,
+                    color_temp_raw=args.temp,
+                )
+                print(
+                    format_frame_json(updated)
+                    if args.json
+                    else format_frame_line(updated, use_color=use_color)
+                )
+                return 0
+
+            if cmd_name == "lut":
+                table_id, entries = client.get_pwm_lut(args.table)
+                if args.json:
+                    print(
+                        json.dumps(
+                            {
+                                "table_id": table_id,
+                                "entries": [
+                                    {"step": i + 1, "warm": e.warm_duty, "cool": e.cool_duty}
+                                    for i, e in enumerate(entries)
+                                ],
+                            },
+                            indent=2,
+                        )
+                    )
+                else:
+                    first = f"({entries[0].warm_duty},{entries[0].cool_duty})"
+                    last = f"({entries[-1].warm_duty},{entries[-1].cool_duty})"
+                    print(f"PWM LUT #{table_id} (100 steps): step1={first} .. step100={last}")
+                return 0
+
+            # Default: monitor mode
+            duration: float | None = getattr(args, "duration", None)
+            json_out: bool = getattr(args, "json", False)
+            stop = False
+
+            def _on_sigint(_sig: int, _frm: object) -> None:
+                nonlocal stop
+                stop = True
+                active.stop()
+
+            prev = signal.signal(signal.SIGINT, _on_sigint)
+            client.send(OPCODE_GET_STATE)
+            deadline = (time.monotonic() + duration) if duration is not None else None
+            try:
+                while not stop and not active.disconnected:
+                    step = 0.25
+                    if deadline is not None:
+                        rem = deadline - time.monotonic()
+                        if rem <= 0:
+                            break
+                        step = min(step, rem)
+                    for frm in client.poll_frames(step):
+                        print(
+                            format_frame_json(frm)
+                            if json_out
+                            else format_frame_line(frm, use_color=use_color),
+                            flush=True,
+                        )
+            finally:
+                signal.signal(signal.SIGINT, prev)
+            return 0
+    except FileNotFoundError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1

@@ -1,0 +1,176 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+
+from open_dlight.circadian import compute_circadian_target, slider_to_kelvin
+from open_dlight.cli import main
+from open_dlight.codec import (
+    OPCODE_ACK,
+    OPCODE_GET_INFO,
+    OPCODE_GET_LUT,
+    OPCODE_GET_STATE,
+    OPCODE_SET_STATE,
+    PwmLutEntry,
+    build_frame,
+    encode_pwm_lut_payload,
+    pack_hid_output_reports,
+)
+from open_dlight.tcp_lan import (
+    decode_tcp_response_frame,
+    encode_tcp_command,
+    mask_sensitive_command,
+)
+from open_dlight.usb_hid import DLightUsbClient, MockHIDBackend
+
+
+def _make_mock_lamp() -> MockHIDBackend:
+    backend = MockHIDBackend()
+    fields = [
+        b"GLAMP001",
+        b"GLSN00000001",
+        b"Google",
+        b"FAKEID01",
+        b"FAKETOK1",
+        b"001122334455",
+    ]
+    info_payload = bytes.fromhex("01013000650065") + b"".join(bytes([len(f)]) + f for f in fields)
+    lut_payload = encode_pwm_lut_payload(
+        1, [PwmLutEntry(warm_duty=i * 2, cool_duty=i * 4) for i in range(100)]
+    )
+
+    state = [0, 70, 50]  # Start OFF, temp=70, bright=50
+
+    def responder(opcode: int, payload: bytes, seq: int) -> list[bytes]:
+        if opcode == OPCODE_GET_INFO:
+            return [build_frame(OPCODE_GET_INFO, info_payload, seq)]
+        if opcode == OPCODE_GET_STATE:
+            return [build_frame(OPCODE_GET_STATE, bytes(state), seq)]
+        if opcode == OPCODE_SET_STATE:
+            state[0], state[1], state[2] = payload[0], payload[1], payload[2]
+            return [build_frame(OPCODE_ACK, b"", seq)]
+        if opcode == OPCODE_GET_LUT:
+            # Real hardware replies with 0x07AC (echoed seq) then 0x0714 (device rolling seq)
+            return [
+                build_frame(OPCODE_ACK, b"", seq),
+                build_frame(OPCODE_GET_LUT, lut_payload, 0xC7),
+            ]
+        return []
+
+    backend.set_responder(responder)
+    return backend
+
+
+def test_usb_client_off_safe_staging_and_cli_commands(
+    capsys: pytest.CaptureFixture[str],
+    tmp_path: Path,
+) -> None:
+    mock = _make_mock_lamp()
+    client = DLightUsbClient(mock)
+
+    # Initial state is OFF; updating brightness & temp leaves power OFF!
+    updated = client.set_state(power=None, brightness=20, color_temp_raw=30)
+    assert updated.power is False
+    assert updated.brightness == 20
+    assert updated.color_temp_raw == 30
+
+    assert main(["info", "--json"], hid_backend=mock) == 0
+    info_json = json.loads(capsys.readouterr().out)
+    assert info_json["model"] == "GLAMP001"
+    assert "FAKETOK1" not in json.dumps(info_json)
+
+    assert main(["info"], hid_backend=mock) == 0
+    assert "GLAMP_FAKEID01" in capsys.readouterr().out
+
+    assert main(["set", "--bright", "65", "--temp", "40", "--json"], hid_backend=mock) == 0
+    set_json = json.loads(capsys.readouterr().out)
+    assert set_json["power"] is False
+    assert set_json["brightness_pct"] == 65
+
+    assert main(["set", "--on", "--bright", "50"], hid_backend=mock) == 0
+    assert "50%" in capsys.readouterr().out
+
+    assert main(["state"], hid_backend=mock) == 0
+    assert "50%" in capsys.readouterr().out
+
+    assert main(["lut", "--table", "1", "--json"], hid_backend=mock) == 0
+    lut_json = json.loads(capsys.readouterr().out)
+    assert lut_json["table_id"] == 1
+    assert len(lut_json["entries"]) == 100
+
+    assert main(["lut", "--table", "1"], hid_backend=mock) == 0
+    assert "PWM LUT #1" in capsys.readouterr().out
+
+    # Enqueue a spontaneous touch event for monitor mode
+    for rid, rbytes in pack_hid_output_reports(build_frame(0x0712, bytes([1, 50, 90]), seq=0x22)):
+        mock.enqueue_input_report(rid, rbytes)
+    assert main(["monitor", "--duration", "0.05"], hid_backend=mock) == 0
+    assert "TOUCH" in capsys.readouterr().out
+
+    # Test analyze-dump CLI subcommand
+    dump_file = tmp_path / "fake.bin"
+    buf = bytearray(0x9000)
+    buf[0x8000:0x8002] = b"\xaa\x50"
+    buf[0x8002] = 0x00
+    buf[0x8003] = 0x10
+    buf[0x8004:0x8008] = (0x20000).to_bytes(4, "little")
+    buf[0x8008:0x800C] = (0x1E0000).to_bytes(4, "little")
+    buf[0x800C:0x8011] = b"ota_0"
+    buf[0x8020:0x8040] = b"\xff" * 32
+    dump_file.write_bytes(buf)
+    assert main(["analyze-dump", str(dump_file), "--json"]) == 0
+    part_json = json.loads(capsys.readouterr().out)
+    assert part_json["partitions"][0]["label"] == "ota_0"
+
+    assert main(["analyze-dump", str(dump_file)]) == 0
+    assert "ota_0" in capsys.readouterr().out
+
+    # Test timeout and chunk callback on unresponsive mock
+    silent_mock = MockHIDBackend()
+    seen_chunks: list[int] = []
+    silent_client = DLightUsbClient(silent_mock, on_chunk=lambda rid, _p: seen_chunks.append(rid))
+    silent_mock.enqueue_input_report(1, b"\x01\x00")
+    with pytest.raises(TimeoutError):
+        silent_client.request(OPCODE_GET_STATE, expect_opcode=OPCODE_GET_STATE, timeout_s=0.05)
+    assert seen_chunks == [1]
+
+
+def test_circadian_and_lan_tcp_codec() -> None:
+    horizon = compute_circadian_target(-5.0)
+    zenith = compute_circadian_target(90.0)
+    assert horizon.color_temp_kelvin == 2600
+    assert horizon.brightness_pct == 50
+    assert zenith.color_temp_kelvin == 6000
+    assert zenith.brightness_pct == 100
+    assert slider_to_kelvin(0) == 2600
+    assert slider_to_kelvin(100) == 6000
+
+    cmd = {"commandType": "SSID_CONNECT", "ssid": "MyNet", "password": "fake-value"}
+    masked = mask_sensitive_command(cmd)
+    assert masked["password"] == "********"
+    assert masked["ssid"] == "********"
+    safe_cmd = {"commandType": "QUERY_DEVICE_STATES"}
+    assert mask_sensitive_command(safe_cmd) is safe_cmd
+
+    encoded = encode_tcp_command({"commandType": "QUERY_DEVICE_STATES"})
+    assert b"QUERY_DEVICE_STATES" in encoded
+
+    # Zero-length ACK payload -> synthesized SUCCESS
+    assert decode_tcp_response_frame(b"\x00\x00\x00\x00") == {"status": "SUCCESS"}
+    body = b'{"status":"SUCCESS","states":{"on":true}}'
+    framed = len(body).to_bytes(4, "big") + body
+    assert decode_tcp_response_frame(framed)["status"] == "SUCCESS"
+
+    with pytest.raises(ValueError, match=">=4 header bytes"):
+        decode_tcp_response_frame(b"\x00\x01")
+    with pytest.raises(ValueError, match="exceeds"):
+        decode_tcp_response_frame((999999).to_bytes(4, "big"))
+    with pytest.raises(ValueError, match="Expected 10 payload bytes"):
+        decode_tcp_response_frame((10).to_bytes(4, "big") + b"short")
+
+    bad = b'{"status":"ERROR"}'
+    bad_framed = len(bad).to_bytes(4, "big") + bad
+    with pytest.raises(ValueError, match="non-SUCCESS"):
+        decode_tcp_response_frame(bad_framed)

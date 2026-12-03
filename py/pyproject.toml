@@ -1,0 +1,61 @@
+[build-system]
+requires = ["hatchling>=1.27.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "open-dlight"
+version = "0.1.0"
+description = "Open USB HID + LAN SDK, circadian engine, and fail-closed Pigweed firmware installer for Google dLight (GED7 / GLAMP001)."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.optional-dependencies]
+esp = ["esptool>=4.8.1"]
+
+[project.scripts]
+open-dlight = "open_dlight.cli:main"
+
+[dependency-groups]
+dev = [
+  "mypy>=1.15.0",
+  "pytest>=8.3.0",
+  "pytest-cov>=6.0.0",
+  "ruff>=0.11.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/open_dlight"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q --strict-markers"
+
+[tool.coverage.run]
+source = ["open_dlight"]
+branch = true
+omit = [
+  # macOS kernel IOKit ctypes wrapper requires live macOS hardware; protocol
+  # session logic above HIDTransport is 100% unit-tested via MockHIDTransport.
+  "src/open_dlight/_macos_iokit.py",
+]
+
+[tool.coverage.report]
+fail_under = 95
+show_missing = true
+
+[tool.mypy]
+python_version = "3.11"
+strict = true
+warn_unreachable = true
+
+[tool.ruff]
+target-version = "py311"
+line-length = 100
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP", "SIM", "PERF", "PIE", "RUF", "C4", "PT", "S"]
+
+[tool.ruff.lint.per-file-ignores]
+"tests/**" = ["S101", "S105"]

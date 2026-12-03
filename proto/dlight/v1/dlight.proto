@@ -1,0 +1,71 @@
+// Copyright 2026 The open-dlight Authors
+// SPDX-License-Identifier: Apache-2.0
+//
+// Canonical Pigweed pw_rpc schema for Google dLight (GLAMP001 / GED7).
+
+syntax = "proto3";
+
+package dlight.v1;
+
+message Empty {}
+
+message LightState {
+  bool on = 1;
+  uint32 brightness_pct = 2;      // 0..100
+  uint32 color_temp_kelvin = 3;   // 2600..6000 K
+  uint32 color_temp_slider = 4;   // 0..100 raw Megawin touch slider coordinate
+  uint32 warm_pwm_permille = 5;   // 0..1000 computed 16-bit LUT warm duty
+  uint32 cool_pwm_permille = 6;   // 0..1000 computed 16-bit LUT cool duty
+}
+
+message SetLightStateRequest {
+  // Optional fields allow off-safe circadian background staging: updating
+  // brightness_pct or color_temp_kelvin while `on` is omitted NEVER forces
+  // the lamp to turn on (eliminating the stock TCP :3333 firmware bug).
+  optional bool on = 1;
+  optional uint32 brightness_pct = 2;
+  optional uint32 color_temp_kelvin = 3;
+}
+
+message TouchEvent {
+  uint64 monotonic_ms = 1;
+  LightState state = 2;
+  uint32 megawin_seq = 3;
+}
+
+message DeviceInfo {
+  string model = 1;
+  string serial = 2;
+  string manufacturer = 3;
+  string device_id = 4;
+  string mac_address = 5;
+  string firmware_version = 6;
+  bool running_pigweed = 7;
+}
+
+message PwmLutEntry {
+  uint32 step_index = 1;  // 0..99
+  uint32 warm_duty = 2;   // uint16
+  uint32 cool_duty = 3;   // uint16
+}
+
+message PwmLutTable {
+  uint32 table_id = 1;
+  repeated PwmLutEntry entries = 2;
+}
+
+service LightingService {
+  rpc GetState(Empty) returns (LightState);
+  rpc SetState(SetLightStateRequest) returns (LightState);
+  rpc SubscribeTouchEvents(Empty) returns (stream TouchEvent);
+}
+
+service DeviceService {
+  rpc GetDeviceInfo(Empty) returns (DeviceInfo);
+  rpc RebootToOta(Empty) returns (Empty);
+}
+
+service CalibrationService {
+  rpc GetPwmLut(PwmLutTable) returns (PwmLutTable);
+  rpc SetPwmLut(PwmLutTable) returns (Empty);
+}

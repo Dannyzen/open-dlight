@@ -1,0 +1,45 @@
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Bzlmod workspace modeled on Google Pigweed's upstream quickstart/bazel & Sense.
+
+module(
+    name = "open_dlight",
+    version = "0.1.0",
+)
+
+bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "freertos", version = "11.1.0.bcr.3")
+bazel_dep(name = "nanopb", version = "0.4.9.1", repo_name = "com_github_nanopb_nanopb")
+bazel_dep(name = "pigweed")
+bazel_dep(name = "platforms", version = "1.1.0")
+bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "rules_platform", version = "0.1.0")
+bazel_dep(name = "rules_python", version = "2.4.2")
+bazel_dep(name = "protobuf", version = "36.2", repo_name = "com_google_protobuf")
+
+bazel_dep(name = "hedron_compile_commands", dev_dependency = True)
+
+archive_override(
+    module_name = "hedron_compile_commands",
+    strip_prefix = "bazel-compile-commands-extractor-163521345aa6366fd1ed801b989b668b5c806f69",
+    urls = ["https://github.com/chadnorvell/bazel-compile-commands-extractor/archive/163521345aa6366fd1ed801b989b668b5c806f69.tar.gz"],
+)
+
+git_override(
+    module_name = "pigweed",
+    commit = "e9bc2d66d92d572afbce9c9fc8b3aca515e18dca",
+    remote = "https://pigweed.googlesource.com/pigweed/pigweed",
+)
+
+register_toolchains(
+    "@pigweed//pw_toolchain/host_clang:host_cc_toolchain_linux",
+    "@pigweed//pw_toolchain/host_clang:host_cc_toolchain_macos",
+    dev_dependency = True,
+)
+
+python = use_extension("@rules_python//python/extensions:python.bzl", "python")
+python.toolchain(
+    is_default = True,
+    python_version = "3.12",
+)

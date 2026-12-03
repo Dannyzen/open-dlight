@@ -1,0 +1,72 @@
+#!/usr/bin/env bash
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Hermetic SHA-256-verified launcher for official bazelbuild/bazelisk v1.31.0.
+# Reads the pinned Bazel version from .bazelversion (8.9.0).
+
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+if command -v bazelisk >/dev/null 2>&1; then
+  exec bazelisk "$@"
+fi
+
+BAZELISK_VERSION="v1.31.0"
+OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+ARCH="$(uname -m)"
+
+case "${OS}-${ARCH}" in
+  darwin-arm64)
+    ASSET="bazelisk-darwin-arm64"
+    EXPECTED_SHA256="c3e737c6728970d967a9b0a06d1314fe1b829224f13ffc2360b9b97dae8db0d8"
+    ;;
+  darwin-x86_64)
+    ASSET="bazelisk-darwin-amd64"
+    EXPECTED_SHA256="27d346ae674aed387a9b6b8f3b6ebd2aca43af9cf0f751b9544def0c95aeda67"
+    ;;
+  linux-x86_64)
+    ASSET="bazelisk-linux-amd64"
+    EXPECTED_SHA256="37c6c243a5a0d2cb6a16a74012c108c47ae9eb5c0455251881e66e7f393a4ce1"
+    ;;
+  linux-aarch64|linux-arm64)
+    ASSET="bazelisk-linux-arm64"
+    EXPECTED_SHA256="202bd85dfd6b427187ffa0cf4892dbae7796ddd37a66f69c75519260492c4aaf"
+    ;;
+  *)
+    echo "Unsupported platform for hermetic bazelisk bootstrap: ${OS}-${ARCH}" >&2
+    exit 1
+    ;;
+esac
+
+CACHE_DIR="${REPO_ROOT}/.cache/bazelisk/${BAZELISK_VERSION}"
+BIN_PATH="${CACHE_DIR}/${ASSET}"
+
+verify_sha256() {
+  local file="$1"
+  local actual=""
+  if command -v shasum >/dev/null 2>&1; then
+    actual="$(shasum -a 256 "${file}" | awk '{print $1}')"
+  else
+    actual="$(sha256sum "${file}" | awk '{print $1}')"
+  fi
+  [[ "${actual}" == "${EXPECTED_SHA256}" ]]
+}
+
+if [[ ! -x "${BIN_PATH}" ]] || ! verify_sha256 "${BIN_PATH}"; then
+  mkdir -p "${CACHE_DIR}"
+  TMP_PATH="${BIN_PATH}.tmp.$$"
+  URL="https://github.com/bazelbuild/bazelisk/releases/download/${BAZELISK_VERSION}/${ASSET}"
+  echo "Bootstrapping official bazelbuild/bazelisk ${BAZELISK_VERSION} (${ASSET})..." >&2
+  curl -fsSL "${URL}" -o "${TMP_PATH}"
+  if ! verify_sha256 "${TMP_PATH}"; then
+    rm -f "${TMP_PATH}"
+    echo "ERROR: SHA-256 mismatch downloading ${URL}" >&2
+    exit 1
+  fi
+  chmod +x "${TMP_PATH}"
+  mv "${TMP_PATH}" "${BIN_PATH}"
+fi
+
+exec "${BIN_PATH}" "$@"

@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from open_dlight.codec import DeviceInfoPayload, PwmLutEntry
+from open_dlight.dump_analyzer import EspPartition, parse_esp32_partition_table
+from open_dlight.installer import (
+    EXPECTED_FLASH_SIZE_BYTES,
+    BackupBundle,
+    BackupVerificationError,
+    InMemoryFlasherBackend,
+    RepeatableInstaller,
+)
+
+
+def _sample_info() -> DeviceInfoPayload:
+    return DeviceInfoPayload(
+        header_hex="01 01 30 00 65 00 65",
+        model="GLAMP001",
+        serial="GLSN00000001",
+        manufacturer="Google",
+        device_id="FAKEID01",
+        mac_address="00:11:22:33:44:55",
+    )
+
+
+def _sample_lut() -> list[PwmLutEntry]:
+    return [PwmLutEntry(warm_duty=i * 3, cool_duty=i * 5) for i in range(100)]
+
+
+def test_fail_closed_refuses_install_when_backup_fails(tmp_path: Path) -> None:
+    backend = InMemoryFlasherBackend(
+        mac_address="00:11:22:33:44:55",
+        initial_flash=b"\xff" * EXPECTED_FLASH_SIZE_BYTES,
+        fail_read=True,
+    )
+    installer = RepeatableInstaller(backend)
+    bundle_path = tmp_path / "unit.dlight-backup.tar.gz"
+
+    with pytest.raises(BackupVerificationError):
+        installer.backup_and_install(
+            backup_path=bundle_path,
+            partition_table_bytes=b"part",
+            firmware_ota0_bytes=b"pigweed-fw",
+            usb_info=_sample_info(),
+            pwm_lut=_sample_lut(),
+        )
+
+    assert backend.erase_count == 0
+    assert backend.write_calls == []
+
+
+def test_backup_verify_install_and_lossless_factory_restore(tmp_path: Path) -> None:
+    stock_image = (b"STOCK_GED7_HEADER_" + b"\xab" * 1006) * 4096
+    stock_image = stock_image[:EXPECTED_FLASH_SIZE_BYTES]
+    backend = InMemoryFlasherBackend(
+        mac_address="00:11:22:33:44:55",
+        initial_flash=stock_image,
+    )
+    installer = RepeatableInstaller(backend)
+    bundle_path = tmp_path / "ged7.dlight-backup.tar.gz"
+
+    manifest = installer.backup_and_install(
+        backup_path=bundle_path,
+        partition_table_bytes=b"PART_TABLE",
+        firmware_ota0_bytes=b"PIGWEED_APP_IMAGE",
+        usb_info=_sample_info(),
+        pwm_lut=_sample_lut(),
+    )
+    assert bundle_path.is_file()
+    assert manifest.flash_size_bytes == EXPECTED_FLASH_SIZE_BYTES
+    assert len(backend.write_calls) == 2
+
+    # Mutated flash is no longer equal to stock_image
+    assert bytes(backend.flash) != stock_image
+
+    # Refuses restore onto mismatched MAC unless forced
+    wrong_mac_backend = InMemoryFlasherBackend(
+        mac_address="AA:BB:CC:DD:EE:FF",
+        initial_flash=b"\x00" * EXPECTED_FLASH_SIZE_BYTES,
+    )
+    with pytest.raises(BackupVerificationError, match="MAC mismatch"):
+        RepeatableInstaller(wrong_mac_backend).restore_factory(bundle_path)
+    assert wrong_mac_backend.write_calls == []
+
+    # Restores exact 4 MiB stock image onto matching MAC
+    installer.restore_factory(bundle_path)
+    assert bytes(backend.flash) == stock_image
+
+
+def test_corrupted_backup_bundle_rejected(tmp_path: Path) -> None:
+    stock_image = b"\x5a" * EXPECTED_FLASH_SIZE_BYTES
+    bundle_path = tmp_path / "tampered.dlight-backup.tar.gz"
+    BackupBundle.create(
+        bundle_path=bundle_path,
+        flash_bytes=stock_image,
+        mac_address="00:11:22:33:44:55",
+        usb_info=_sample_info(),
+        pwm_lut=_sample_lut(),
+    )
+    # Tamper with size expectation by passing wrong-length flash at creation
+    with pytest.raises(BackupVerificationError, match="4194304"):
+        BackupBundle.create(
+            bundle_path=tmp_path / "short.tar.gz",
+            flash_bytes=b"short",
+            mac_address="00:11:22:33:44:55",
+            usb_info=None,
+            pwm_lut=None,
+        )
+
+    # Missing file, corrupt gzip, and tampered flash.bin SHA-256 must all fail closed
+    with pytest.raises(BackupVerificationError, match="not found"):
+        BackupBundle.verify_and_load(tmp_path / "missing.tar.gz")
+
+    bad_gz = tmp_path / "corrupt.tar.gz"
+    bad_gz.write_bytes(b"not-a-tarball")
+    with pytest.raises(BackupVerificationError, match="Corrupt"):
+        BackupBundle.verify_and_load(bad_gz)
+
+    # Create bundle without optional usb_info/pwm_lut, then corrupt flash.bin inside tar
+    minimal_path = tmp_path / "minimal.dlight-backup.tar.gz"
+    manifest = BackupBundle.create(
+        bundle_path=minimal_path,
+        flash_bytes=stock_image,
+        mac_address="00:11:22:33:44:55",
+        usb_info=None,
+        pwm_lut=None,
+    )
+    import io
+    import json
+    import tarfile
+
+    sha_bad = tmp_path / "sha_mismatch.tar.gz"
+    with tarfile.open(sha_bad, "w:gz") as tar:
+        m_bytes = json.dumps(manifest.to_dict()).encode("utf-8")
+        mi = tarfile.TarInfo("manifest.json")
+        mi.size = len(m_bytes)
+        tar.addfile(mi, io.BytesIO(m_bytes))
+
+        flipped = b"\x00" + stock_image[1:]
+        fi = tarfile.TarInfo("flash.bin")
+        fi.size = len(flipped)
+        tar.addfile(fi, io.BytesIO(flipped))
+
+    with pytest.raises(BackupVerificationError, match="SHA-256 mismatch"):
+        BackupBundle.verify_and_load(sha_bad)
+
+
+def test_esp32_partition_table_analyzer() -> None:
+    # Build synthetic ESP32 partition entry (0xAA 0x50 magic at offset 0x8000)
+    entry = bytearray(32)
+    entry[0:2] = b"\xaa\x50"  # ESP_PARTITION_MAGIC
+    entry[2] = 0x00  # app
+    entry[3] = 0x10  # ota_0
+    entry[4:8] = (0x00020000).to_bytes(4, "little")
+    entry[8:12] = (0x001E0000).to_bytes(4, "little")
+    label = b"ota_0"
+    entry[12 : 12 + len(label)] = label
+
+    end_marker = b"\xff" * 32
+    flash = bytearray(0x9000)
+    flash[0x8000:0x8020] = entry
+    flash[0x8020:0x8040] = end_marker
+
+    parts = parse_esp32_partition_table(bytes(flash))
+    assert parts == [
+        EspPartition(
+            label="ota_0",
+            part_type=0x00,
+            subtype=0x10,
+            offset=0x20000,
+            size=0x1E0000,
+        )
+    ]
+    with pytest.raises(ValueError, match="smaller than partition offset"):
+        parse_esp32_partition_table(b"tiny")
