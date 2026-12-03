@@ -8,15 +8,18 @@ from typing import Protocol, Self
 
 from .codec import (
     OPCODE_ACK,
+    OPCODE_COMMIT_LUT,
     OPCODE_GET_INFO,
     OPCODE_GET_LUT,
     OPCODE_GET_STATE,
+    OPCODE_SET_LUT,
     OPCODE_SET_STATE,
     DeviceInfoPayload,
     DLightFrame,
     FrameStreamDecoder,
     PwmLutEntry,
     build_frame,
+    encode_pwm_lut_payload,
     extract_hid_chunk_payload,
     pack_hid_output_reports,
     parse_device_info,
@@ -96,7 +99,10 @@ class DLightUsbClient:
         seq = self._seq & 0xFF
         self._seq = (self._seq + 1) & 0xFF
         frame = build_frame(opcode=opcode, payload=payload, seq=seq)
-        for rid, rbytes in pack_hid_output_reports(frame):
+        reports = pack_hid_output_reports(frame)
+        for idx, (rid, rbytes) in enumerate(reports):
+            if idx > 0 and not isinstance(self.backend, MockHIDBackend):
+                time.sleep(0.004)
             self.backend.send_output_report(rid, rbytes)
         return seq
 
@@ -154,7 +160,7 @@ class DLightUsbClient:
         self.request(OPCODE_SET_STATE, payload, expect_opcode=OPCODE_ACK)
         return self.get_state()
 
-    def get_pwm_lut(self, table_id: int = 1) -> tuple[int, list[PwmLutEntry]]:
+    def get_pwm_lut(self, table_id: int = 0) -> tuple[int, list[PwmLutEntry]]:
         frame = self.request(
             OPCODE_GET_LUT,
             bytes([table_id & 0xFF]),
@@ -162,3 +168,15 @@ class DLightUsbClient:
             match_seq=False,
         )
         return parse_pwm_lut_payload(frame.payload)
+
+    def set_pwm_lut(
+        self,
+        table_id: int,
+        entries: list[PwmLutEntry],
+        *,
+        commit: bool = True,
+    ) -> None:
+        payload = encode_pwm_lut_payload(table_id=table_id, entries=entries)
+        self.request(OPCODE_SET_LUT, payload, expect_opcode=OPCODE_ACK)
+        if commit:
+            self.request(OPCODE_COMMIT_LUT, b"", expect_opcode=OPCODE_ACK)

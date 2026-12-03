@@ -9,15 +9,19 @@ from open_dlight.circadian import compute_circadian_target, slider_to_kelvin
 from open_dlight.cli import main
 from open_dlight.codec import (
     OPCODE_ACK,
+    OPCODE_COMMIT_LUT,
     OPCODE_GET_INFO,
     OPCODE_GET_LUT,
     OPCODE_GET_STATE,
+    OPCODE_SET_LUT,
     OPCODE_SET_STATE,
+    DeviceInfoPayload,
     PwmLutEntry,
     build_frame,
     encode_pwm_lut_payload,
     pack_hid_output_reports,
 )
+from open_dlight.installer import EXPECTED_FLASH_SIZE_BYTES, BackupBundle
 from open_dlight.tcp_lan import (
     decode_tcp_response_frame,
     encode_tcp_command,
@@ -50,6 +54,8 @@ def _make_mock_lamp() -> MockHIDBackend:
             return [build_frame(OPCODE_GET_STATE, bytes(state), seq)]
         if opcode == OPCODE_SET_STATE:
             state[0], state[1], state[2] = payload[0], payload[1], payload[2]
+            return [build_frame(OPCODE_ACK, b"", seq)]
+        if opcode in (OPCODE_SET_LUT, OPCODE_COMMIT_LUT):
             return [build_frame(OPCODE_ACK, b"", seq)]
         if opcode == OPCODE_GET_LUT:
             # Real hardware replies with 0x07AC (echoed seq) then 0x0714 (device rolling seq)
@@ -103,6 +109,28 @@ def test_usb_client_off_safe_staging_and_cli_commands(
     assert main(["lut", "--table", "1"], hid_backend=mock) == 0
     assert "PWM LUT #1" in capsys.readouterr().out
 
+    client.set_pwm_lut(1, [PwmLutEntry(warm_duty=i, cool_duty=i) for i in range(100)])
+
+    bpath = tmp_path / "cli.dlight-backup.tar.gz"
+    BackupBundle.create(
+        bundle_path=bpath,
+        flash_bytes=b"\xff" * EXPECTED_FLASH_SIZE_BYTES,
+        mac_address="00:11:22:33:44:55",
+        usb_info=DeviceInfoPayload(
+            header_hex="01",
+            model="GLAMP001",
+            serial="GLSN00000001",
+            manufacturer="Google",
+            device_id="FAKEID01",
+            mac_address="00:11:22:33:44:55",
+        ),
+        pwm_lut=None,
+    )
+    assert main(["verify-backup", str(bpath), "--json"]) == 0
+    assert "00:11:22:33:44:55" in capsys.readouterr().out
+    assert main(["verify-backup", str(bpath)]) == 0
+    assert "VERIFIED OK" in capsys.readouterr().out
+
     # Enqueue a spontaneous touch event for monitor mode
     for rid, rbytes in pack_hid_output_reports(build_frame(0x0712, bytes([1, 50, 90]), seq=0x22)):
         mock.enqueue_input_report(rid, rbytes)
@@ -141,11 +169,13 @@ def test_circadian_and_lan_tcp_codec() -> None:
     horizon = compute_circadian_target(-5.0)
     zenith = compute_circadian_target(90.0)
     assert horizon.color_temp_kelvin == 2600
+    assert horizon.color_temp_slider == 100  # Hardware verified: slider=100 is 2600K Warm
     assert horizon.brightness_pct == 50
     assert zenith.color_temp_kelvin == 6000
+    assert zenith.color_temp_slider == 0  # Hardware verified: slider=0 is 6000K Cool
     assert zenith.brightness_pct == 100
-    assert slider_to_kelvin(0) == 2600
-    assert slider_to_kelvin(100) == 6000
+    assert slider_to_kelvin(0) == 6000
+    assert slider_to_kelvin(100) == 2600
 
     cmd = {"commandType": "SSID_CONNECT", "ssid": "MyNet", "password": "fake-value"}
     masked = mask_sensitive_command(cmd)

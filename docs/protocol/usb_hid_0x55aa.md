@@ -27,9 +27,11 @@ N+2..3  2 B    CRC-16/XMODEM (poly=0x1021, init=0x0000, big-endian, no reflectio
 | :--- | :--- | :--- | :--- | :--- |
 | `0x0700` | Host → Lamp | `0 B` | Echoed in `0x07AC` | Ping / No-op |
 | `0x0701` | Host ↔ Lamp | Req `0 B`, Resp `67 B` | Echoed in `0x0701` | `GET_DEVICE_INFO`: 7-byte FW/HW header + 6 length-prefixed UTF-8 strings (`model`, `serial`, `manufacturer`, `device_id`, `pairing_token` [redact!], `mac_address`) |
-| `0x0710` | Host → Lamp | `[power, temp, bright]` (`3 B`) | Echoed in `0x07AC` | `SET_LIGHT_STATE`: Atomic update (`power` `0`/`1`, `temp` `0..100`, `bright` `0..100`). **Off-safe:** setting `power=0` updates staged `temp`/`bright` without turning LEDs on |
+| `0x0710` | Host → Lamp | `[power, temp, bright]` (`3 B`) | Echoed in `0x07AC` | `SET_LIGHT_STATE`: Atomic update (`power` `0`/`1`, `temp` `0..100` where `0 = 6000K Cool` and `100 = 2600K Warm`, `bright` `0..100`). **Off-safe:** setting `power=0` updates staged `temp`/`bright` without turning LEDs on |
 | `0x0711` | Host ↔ Lamp | Req `0 B`, Resp `3 B` | Echoed in `0x0711` | `GET_LIGHT_STATE`: Returns `[power, temp, bright]` |
 | `0x0712` | Lamp → Host | `[power, temp, bright]` (`3 B`) | Device rolling `seq` | `EVENT_LIGHT_STATE`: Spontaneous push frame emitted on physical touch-bar input |
-| `0x0713` | Host → Lamp | `table_id` + `100 × (u16, u16)` (`401 B`) | Echoed in `0x07AC` | `SET_PWM_LUT`: Writes 100-step big-endian Warm/Cool 16-bit duty table |
-| `0x0714` | Host ↔ Lamp | Req `1 B` (`table_id`), Resp `401 B` | `0x07AC` echoes `seq`, then `0x0714` uses device rolling `seq` | `GET_PWM_LUT`: Reads 100-step big-endian Warm/Cool 16-bit duty table |
+| `0x0713` | Host → Lamp | `table_id` + `100 × (u16, u16)` (`401 B`) | Echoed in `0x07AC` | `SET_PWM_LUT`: Stages 100-step big-endian Warm/Cool 16-bit duty table (`table_id` `0..34` = `6000K → 2600K` in `100K` steps). **Must pace multi-report TX at `<= 16 B` per HID report (`4 ms` gap) to avoid overflowing the Megawin 8051's 32-byte UART bridge FIFO!** |
+| `0x0714` | Host ↔ Lamp | Req `1 B` (`table_id`), Resp `401 B` | `0x07AC` echoes `seq`, then `0x0714` uses device rolling `seq` | `GET_PWM_LUT`: Reads 100-step big-endian Warm/Cool 16-bit duty table (`0..34`) |
+| `0x0715` | Host → Lamp | `0 B` | Echoed in `0x07AC` | `COMMIT_PWM_LUT`: Persists staged `0x0713` LUT updates to non-volatile storage |
+| `0x0730` | Host ↔ Lamp | Req `0 B`, Resp `13 B` | Echoed in `0x0730` | `GET_TOUCH_CONFIG`: Returns Megawin capacitive slider/button sensitivity parameters (`01 00 64 00 78 00 1f 00 1f 00 1f 0f 00`) |
 | `0x07AC` | Lamp → Host | `0 B` | Echoes request `seq` | `ACK` |

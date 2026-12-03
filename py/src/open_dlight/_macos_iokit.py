@@ -206,6 +206,9 @@ class MacIOKitHIDBackend:
         self._iokit.IOHIDDeviceRegisterInputReportCallback(
             self._dev, self._report_buf, 65, on_report, None
         )
+        # Allow macOS DriverKit AppleUserUSBHostHIDDevice Mach port to finish arming
+        self._cf.CFRunLoopRunInMode(self._default_mode, 0.05, False)
+        self._chunks.clear()
         return self
 
     def __exit__(self, *_exc: object) -> None:

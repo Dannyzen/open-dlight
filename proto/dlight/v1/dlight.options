@@ -5,4 +5,4 @@ dlight.v1.DeviceInfo.manufacturer max_size:16
 dlight.v1.DeviceInfo.device_id max_size:16
 dlight.v1.DeviceInfo.mac_address max_size:18
 dlight.v1.DeviceInfo.firmware_version max_size:24
-dlight.v1.PwmLutTable.entries max_count:100
+dlight.v1.PwmLutTable.packed_duties max_size:400

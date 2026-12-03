@@ -18,11 +18,14 @@ OPCODE_GET_STATE = 0x0711
 OPCODE_EVENT_STATE = 0x0712
 OPCODE_SET_LUT = 0x0713
 OPCODE_GET_LUT = 0x0714
+OPCODE_COMMIT_LUT = 0x0715
+OPCODE_GET_TOUCH_CONFIG = 0x0730
 OPCODE_ACK = 0x07AC
 
 MIN_TAIL_LEN = 5
 MAX_TAIL_LEN = 1024
 LUT_ENTRY_COUNT = 100
+DEFAULT_HID_TX_CHUNK_SIZE = 16  # Prevents overflowing Megawin 8051 32B UART FIFO
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,13 +114,18 @@ def build_frame(opcode: int, payload: bytes, seq: int) -> bytes:
     return body + crc.to_bytes(2, "big")
 
 
-def pack_hid_output_reports(frame: bytes) -> list[tuple[int, bytes]]:
+def pack_hid_output_reports(
+    frame: bytes,
+    *,
+    max_chunk_size: int = DEFAULT_HID_TX_CHUNK_SIZE,
+) -> list[tuple[int, bytes]]:
     """Split an arbitrary-length frame into <=63B numbered HID Output Reports."""
     if not frame:
         raise ValueError("Cannot pack empty frame")
+    step = max(1, min(0x3F, max_chunk_size))
     reports: list[tuple[int, bytes]] = []
-    for offset in range(0, len(frame), 0x3F):
-        chunk = frame[offset : offset + 0x3F]
+    for offset in range(0, len(frame), step):
+        chunk = frame[offset : offset + step]
         rid = len(chunk)
         reports.append((rid, bytes([rid]) + chunk))
     return reports

@@ -34,8 +34,8 @@ pnpm dev
 
 ### 3. Pigweed Bzlmod Build (`./bazelw`)
 ```sh
-./bazelw build --config=presubmit
-./bazelw test --config=presubmit
+./bazelw build //proto/... //modules/... //targets/host_simulator/...
+./bazelw test //:unit_tests
 ./bazelw run //:simulator
 ```
 

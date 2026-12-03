@@ -8,6 +8,29 @@ from dataclasses import dataclass
 PARTITION_TABLE_OFFSET = 0x8000
 PARTITION_TABLE_MAX_LEN = 0xC00
 ESP_PARTITION_MAGIC = b"\xaa\x50"
+ESP_APP_DESC_MAGIC = (0xABCD5432).to_bytes(4, "little")
+
+
+@dataclass(frozen=True, slots=True)
+class EspAppMetadata:
+    """Decoded ESP-IDF `esp_app_desc_t` structure embedded in app partitions."""
+
+    offset: int
+    project_name: str
+    version: str
+    idf_ver: str
+    compile_date: str
+    compile_time: str
+
+    def to_dict(self) -> dict[str, str | int]:
+        return {
+            "offset_hex": f"0x{self.offset:06x}",
+            "project_name": self.project_name,
+            "version": self.version,
+            "idf_ver": self.idf_ver,
+            "compile_date": self.compile_date,
+            "compile_time": self.compile_time,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -63,3 +86,23 @@ def parse_esp32_partition_table(
             )
         )
     return partitions
+
+
+def _c_str(buf: bytes) -> str:
+    return buf.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+
+
+def extract_esp_app_metadata(flash_image: bytes) -> EspAppMetadata | None:
+    """Scan flash_image for ESP-IDF `esp_app_desc_t` (0xABCD5432) metadata."""
+    idx = flash_image.find(ESP_APP_DESC_MAGIC)
+    if idx < 0 or idx + 256 > len(flash_image):
+        return None
+    desc = flash_image[idx : idx + 256]
+    return EspAppMetadata(
+        offset=idx,
+        version=_c_str(desc[16:48]),
+        project_name=_c_str(desc[48:80]),
+        compile_time=_c_str(desc[80:96]),
+        compile_date=_c_str(desc[96:112]),
+        idf_ver=_c_str(desc[112:144]),
+    )

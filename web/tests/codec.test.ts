@@ -35,12 +35,12 @@ describe("0x55AA TypeScript Codec", () => {
     expect(built).toEqual(hw);
   });
 
-  it("packs large frames into <=63B HID Output Reports and reassembles fragmented chunks", () => {
+  it("packs large frames into 16B FIFO-safe HID Output Reports and reassembles fragmented chunks", () => {
     const big = buildFrame(OPCODE_GET_INFO, new Uint8Array(67).fill(0x41), 0x09);
     const reports = packHidOutputReports(big);
-    expect(reports).toHaveLength(2);
-    expect(reports[0]?.reportId).toBe(63);
-    expect(reports[1]?.reportId).toBe(13);
+    expect(reports.map((r) => r.reportId)).toEqual([16, 16, 16, 16, 12]);
+    const wide = packHidOutputReports(big, 63);
+    expect(wide.map((r) => r.reportId)).toEqual([63, 13]);
 
     const decoder = new FrameStreamDecoder();
     const noiseAndFrames = new Uint8Array([

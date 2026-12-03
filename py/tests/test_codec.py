@@ -33,15 +33,18 @@ def test_extract_hid_chunk_and_multi_report_packing() -> None:
     assert extract_hid_chunk_payload(1, b"\x01\x55") == b"\x55"
     assert extract_hid_chunk_payload(2, b"\xaa\xbb") == b"\xaa\xbb"
 
-    # A 76-byte frame splits into a 63-byte report + 13-byte report
+    # Default max_chunk_size=16 avoids overflowing the Megawin 8051's 32B UART FIFO:
+    # 76-byte frame -> four 16B chunks + one 12B chunk (5 reports)
     big_frame = build_frame(OPCODE_GET_INFO, b"x" * 67, seq=0x05)
     assert len(big_frame) == 76
     reports = pack_hid_output_reports(big_frame)
-    assert len(reports) == 2
-    assert reports[0][0] == 63
-    assert reports[1][0] == 13
+    assert [rid for rid, _ in reports] == [16, 16, 16, 16, 12]
     reassembled = b"".join(extract_hid_chunk_payload(rid, buf) for rid, buf in reports)
     assert reassembled == big_frame
+
+    # Explicit 63B chunking still supported when requested
+    wide_reports = pack_hid_output_reports(big_frame, max_chunk_size=63)
+    assert [rid for rid, _ in wide_reports] == [63, 13]
 
 
 def test_stream_decoder_fragmentation_resync_and_bad_crc() -> None:

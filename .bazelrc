@@ -22,7 +22,3 @@ common --host_per_file_copt=external/.*@-w
 common:asan --@pigweed//pw_toolchain/host_clang:asan
 common:tsan --@pigweed//pw_toolchain/host_clang:tsan
 common:ubsan --@pigweed//pw_toolchain/host_clang:ubsan
-
-# Presubmit target set
-build:presubmit -- //modules/... //proto/... //targets/host_simulator/...
-test:presubmit -- //modules/...

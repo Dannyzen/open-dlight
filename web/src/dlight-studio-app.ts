@@ -9,7 +9,11 @@ import { ESPLoader, Transport } from "esptool-js";
 import { LitElement, css, html } from "lit";
 import { customElement, state } from "lit/decorators.js";
 import { type DeviceInfoPayload, PRODUCT_ID, VENDOR_ID } from "./codec.js";
-import { EXPECTED_FLASH_SIZE_BYTES, WebInstallerWorkflow } from "./installer_workflow.js";
+import {
+  EXPECTED_FLASH_SIZE_BYTES,
+  type EspBootloaderLike,
+  WebInstallerWorkflow,
+} from "./installer_workflow.js";
 import { DLightWebHidController, type WebHidPortLike } from "./webhid_controller.js";
 
 interface BrowserHIDDevice {
@@ -106,8 +110,7 @@ export class DLightStudioApp extends LitElement {
   @state() private declare backupReady: boolean;
 
   private controller: DLightWebHidController | null = null;
-  private esptoolRef: typeof ESPLoader = ESPLoader;
-  private transportRef: typeof Transport = Transport;
+  private installer: WebInstallerWorkflow | null = null;
 
   public constructor() {
     super();
@@ -118,8 +121,62 @@ export class DLightStudioApp extends LitElement {
     this.deviceInfo = null;
     this.statusLog = "Ready. Leave 24V unplugged unless using an ADuM3160 USB isolator.";
     this.backupReady = false;
-    void this.esptoolRef;
-    void this.transportRef;
+  }
+
+  private async runWebSerialBackup(): Promise<void> {
+    const nav = navigator as unknown as {
+      serial?: { requestPort(): Promise<ConstructorParameters<typeof Transport>[0]> };
+    };
+    if (!nav.serial) {
+      this.statusLog = "WebSerial requires Chrome or Edge on desktop.";
+      return;
+    }
+    const serialPort = await nav.serial.requestPort();
+    const transport = new Transport(serialPort, true);
+    const loader = new ESPLoader({
+      transport,
+      baudrate: 460800,
+      romBaudrate: 115200,
+    });
+    await loader.main();
+
+    const adapter: EspBootloaderLike = {
+      readMac: async () => await loader.chip.readMac(loader),
+      readFlash: async (offset, size) => await loader.readFlash(offset, size),
+      writeFlashRegions: async (regions) => {
+        await loader.writeFlash({
+          fileArray: regions.map((r) => ({
+            address: r.offset,
+            data: r.data,
+          })),
+          flashSize: "4MB",
+          flashMode: "dio",
+          flashFreq: "40m",
+          eraseAll: false,
+          compress: true,
+        });
+      },
+    };
+
+    const wf = new WebInstallerWorkflow(adapter);
+    this.statusLog = "Reading 4 MiB factory ESP32 flash via esptool-js...";
+    const backup = await wf.captureFactoryBackup();
+
+    const copy = new Uint8Array(backup.flashBytes.byteLength);
+    copy.set(backup.flashBytes);
+    const blob = new Blob([copy.buffer], { type: "application/octet-stream" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `dlight_${backup.macAddress.replace(/:/g, "")}_factory_4mb.bin`;
+    link.click();
+    URL.revokeObjectURL(url);
+
+    await wf.confirmBackupDownloaded(backup.flashBytes);
+    this.installer = wf;
+    this.backupReady = wf.isFlashUnlocked;
+    this.statusLog = `Verified 4 MiB factory backup (SHA-256: ${backup.sha256.slice(0, 16)}...).`;
+    void this.installer;
   }
 
   private async connectWebHid(): Promise<void> {
@@ -227,8 +284,8 @@ export class DLightStudioApp extends LitElement {
           Fail-closed contract: flashing is locked until a verified
           <code>${EXPECTED_FLASH_SIZE_BYTES}</code>-byte (4 MiB) factory backup is saved.
         </p>
-        <button disabled title="Unlocked once ESP32 UART pads are connected in dl-b2c.2">
-          Step 1: Dump &amp; Download 4 MiB Factory Backup
+        <button @click=${() => void this.runWebSerialBackup()}>
+          Step 1: Dump &amp; Download 4 MiB Factory Backup (WebSerial)
         </button>
         <button ?disabled=${!this.backupReady}>
           Step 2: Flash Open Pigweed Dual-OTA Image

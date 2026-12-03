@@ -39,11 +39,11 @@ TEST(LightingEngineTest, TurningOnComputesWarmAndCoolPwmChannels) {
   auto st = engine.ApplyPatch(patch);
 
   EXPECT_TRUE(st.on);
-  EXPECT_EQ(st.slider_0_100, static_cast<uint8_t>(0));
+  EXPECT_EQ(st.slider_0_100, static_cast<uint8_t>(100));
   EXPECT_TRUE(st.warm_pwm_permille > 900);
   EXPECT_EQ(st.cool_pwm_permille, static_cast<uint16_t>(0));
 
-  // Switch to full cool (6000K) and clamp out-of-range inputs cleanly
+  // Switch to full cool (6000K -> slider=0) and clamp out-of-range inputs cleanly
   StatePatch cool_patch{};
   cool_patch.has_brightness = true;
   cool_patch.brightness_pct = 150;  // Clamped to 100
@@ -53,7 +53,7 @@ TEST(LightingEngineTest, TurningOnComputesWarmAndCoolPwmChannels) {
 
   EXPECT_EQ(st.brightness_pct, static_cast<uint8_t>(100));
   EXPECT_EQ(st.color_temp_kelvin, static_cast<uint16_t>(6000));
-  EXPECT_EQ(st.slider_0_100, static_cast<uint8_t>(100));
+  EXPECT_EQ(st.slider_0_100, static_cast<uint8_t>(0));
   EXPECT_EQ(st.warm_pwm_permille, static_cast<uint16_t>(0));
   EXPECT_TRUE(st.cool_pwm_permille > 900);
 }

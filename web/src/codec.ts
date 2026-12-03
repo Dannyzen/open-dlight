@@ -21,6 +21,7 @@ export const OPCODE_ACK = 0x07ac;
 const MIN_TAIL_LEN = 5;
 const MAX_TAIL_LEN = 1024;
 const LUT_ENTRY_COUNT = 100;
+export const DEFAULT_HID_TX_CHUNK_SIZE = 16;
 
 export interface DLightFrame {
   readonly raw: Uint8Array;
@@ -89,13 +90,17 @@ export function buildFrame(opcode: number, payload: Uint8Array, seq: number): Ui
   return out;
 }
 
-export function packHidOutputReports(frame: Uint8Array): HidOutputReport[] {
+export function packHidOutputReports(
+  frame: Uint8Array,
+  maxChunkSize: number = DEFAULT_HID_TX_CHUNK_SIZE,
+): HidOutputReport[] {
   if (frame.length === 0) {
     throw new RangeError("Cannot pack empty frame");
   }
+  const step = Math.max(1, Math.min(0x3f, maxChunkSize));
   const reports: HidOutputReport[] = [];
-  for (let offset = 0; offset < frame.length; offset += 0x3f) {
-    const slice = frame.subarray(offset, Math.min(offset + 0x3f, frame.length));
+  for (let offset = 0; offset < frame.length; offset += step) {
+    const slice = frame.subarray(offset, Math.min(offset + step, frame.length));
     reports.push({ reportId: slice.length, payload: new Uint8Array(slice) });
   }
   return reports;

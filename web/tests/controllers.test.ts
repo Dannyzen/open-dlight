@@ -47,47 +47,67 @@ class FakeWebHidPort implements WebHidPortLike {
     }
   }
 
+  private txDecoder = new (class {
+    private buf = new Uint8Array(0);
+    public push(chunk: Uint8Array): Uint8Array[] {
+      const m = new Uint8Array(this.buf.length + chunk.length);
+      m.set(this.buf, 0);
+      m.set(chunk, this.buf.length);
+      this.buf = m;
+      const out: Uint8Array[] = [];
+      while (this.buf.length >= 4) {
+        const tail = ((this.buf[2] ?? 0) << 8) | (this.buf[3] ?? 0);
+        if (this.buf.length < 4 + tail) break;
+        out.push(this.buf.slice(0, 4 + tail));
+        this.buf = this.buf.slice(4 + tail);
+      }
+      return out;
+    }
+  })();
+
   public async sendReport(reportId: number, data: Uint8Array): Promise<void> {
     expect(reportId).toBe(data.length);
-    const opcode = ((data[4] ?? 0) << 8) | (data[5] ?? 0);
-    const seq = data[data.length - 3] ?? 0;
+    for (const frame of this.txDecoder.push(data)) {
+      const opcode = ((frame[4] ?? 0) << 8) | (frame[5] ?? 0);
+      const seq = frame[frame.length - 3] ?? 0;
 
-    if (opcode === OPCODE_GET_STATE) {
-      this.emitFrame(
-        buildFrame(OPCODE_GET_STATE, new Uint8Array(this.state), seq),
-      );
-    } else if (opcode === OPCODE_SET_STATE) {
-      this.state = [data[6] ?? 0, data[7] ?? 0, data[8] ?? 0];
-      this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
-    } else if (opcode === OPCODE_GET_INFO) {
-      const enc = new TextEncoder();
-      const strs = [
-        "GLAMP001",
-        "GLSN00000001",
-        "Google",
-        "FAKEID01",
-        "FAKETOK1",
-        "001122334455",
-      ].map((s) => enc.encode(s));
-      const hdr = new Uint8Array([1, 1, 0x30, 0, 0x65, 0, 0x65]);
-      const buf = new Uint8Array(
-        hdr.length + strs.reduce((a, b) => a + 1 + b.length, 0),
-      );
-      buf.set(hdr, 0);
-      let p = hdr.length;
-      for (const s of strs) {
-        buf[p++] = s.length;
-        buf.set(s, p);
-        p += s.length;
+      if (opcode === OPCODE_GET_STATE) {
+        this.emitFrame(
+          buildFrame(OPCODE_GET_STATE, new Uint8Array(this.state), seq),
+        );
+      } else if (opcode === OPCODE_SET_STATE) {
+        this.state = [frame[6] ?? 0, frame[7] ?? 0, frame[8] ?? 0];
+        this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
+      } else if (opcode === OPCODE_GET_INFO) {
+        const enc = new TextEncoder();
+        const strs = [
+          "GLAMP001",
+          "GLSN00000001",
+          "Google",
+          "FAKEID01",
+          "FAKETOK1",
+          "001122334455",
+        ].map((s) => enc.encode(s));
+        const hdr = new Uint8Array([1, 1, 0x30, 0, 0x65, 0, 0x65]);
+        const buf = new Uint8Array(
+          hdr.length + strs.reduce((a, b) => a + 1 + b.length, 0),
+        );
+        buf.set(hdr, 0);
+        let p = hdr.length;
+        for (const s of strs) {
+          buf[p++] = s.length;
+          buf.set(s, p);
+          p += s.length;
+        }
+        this.emitFrame(buildFrame(OPCODE_GET_INFO, buf, seq));
+      } else if (opcode === OPCODE_GET_LUT) {
+        const lut = encodePwmLutPayload(
+          1,
+          Array.from({ length: 100 }, (_, i) => ({ warmDuty: i, coolDuty: i * 2 })),
+        );
+        this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
+        this.emitFrame(buildFrame(OPCODE_GET_LUT, lut, 0xc7));
       }
-      this.emitFrame(buildFrame(OPCODE_GET_INFO, buf, seq));
-    } else if (opcode === OPCODE_GET_LUT) {
-      const lut = encodePwmLutPayload(
-        1,
-        Array.from({ length: 100 }, (_, i) => ({ warmDuty: i, coolDuty: i * 2 })),
-      );
-      this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
-      this.emitFrame(buildFrame(OPCODE_GET_LUT, lut, 0xc7));
     }
   }
 }

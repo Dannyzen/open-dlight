@@ -5,7 +5,12 @@ from pathlib import Path
 import pytest
 
 from open_dlight.codec import DeviceInfoPayload, PwmLutEntry
-from open_dlight.dump_analyzer import EspPartition, parse_esp32_partition_table
+from open_dlight.dump_analyzer import (
+    EspAppMetadata,
+    EspPartition,
+    extract_esp_app_metadata,
+    parse_esp32_partition_table,
+)
 from open_dlight.installer import (
     EXPECTED_FLASH_SIZE_BYTES,
     BackupBundle,
@@ -176,3 +181,22 @@ def test_esp32_partition_table_analyzer() -> None:
     ]
     with pytest.raises(ValueError, match="smaller than partition offset"):
         parse_esp32_partition_table(b"tiny")
+
+    # Build synthetic ESP-IDF esp_app_desc_t (magic 0xABCD5432 LE at app offset + 0x20)
+    app_seg = bytearray(512)
+    app_seg[0x20:0x24] = (0xABCD5432).to_bytes(4, "little")
+    app_seg[0x30:0x36] = b"1.0.4\x00"
+    app_seg[0x50:0x58] = b"ged7_fw\x00"
+    app_seg[0x70:0x79] = b"08:00:00\x00"
+    app_seg[0x80:0x8C] = b"Oct 12 2021\x00"
+    app_seg[0x90:0x98] = b"v4.3.1\x00\x00"
+    flash[0x9000:0x9200] = app_seg
+    meta = extract_esp_app_metadata(bytes(flash))
+    assert meta == EspAppMetadata(
+        offset=0x9020,
+        project_name="ged7_fw",
+        version="1.0.4",
+        idf_ver="v4.3.1",
+        compile_date="Oct 12 2021",
+        compile_time="08:00:00",
+    )

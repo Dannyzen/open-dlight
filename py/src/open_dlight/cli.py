@@ -12,7 +12,8 @@ from pathlib import Path
 
 from ._macos_iokit import MacIOKitHIDBackend
 from .codec import OPCODE_ACK, OPCODE_EVENT_STATE, OPCODE_GET_STATE, DLightFrame
-from .dump_analyzer import parse_esp32_partition_table
+from .dump_analyzer import extract_esp_app_metadata, parse_esp32_partition_table
+from .installer import BackupBundle
 from .usb_hid import DLightUsbClient, HIDBackend
 
 
@@ -114,10 +115,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_mon.add_argument("--json", action="store_true")
 
     p_dump = sub.add_parser(
-        "analyze-dump", help="Inspect ESP32 partition table in a 4 MiB flash backup."
+        "analyze-dump", help="Inspect ESP32 partition table & app metadata in a 4 MiB dump."
     )
     p_dump.add_argument("image", type=Path)
     p_dump.add_argument("--json", action="store_true")
+
+    p_ver = sub.add_parser(
+        "verify-backup", help="Verify SHA-256 and manifest integrity of a .dlight-backup.tar.gz."
+    )
+    p_ver.add_argument("bundle", type=Path)
+    p_ver.add_argument("--json", action="store_true")
 
     return parser
 
@@ -130,12 +137,37 @@ def main(
     args = build_parser().parse_args(argv)
     cmd_name = args.subcmd or "monitor"
 
+    if cmd_name == "verify-backup":
+        manifest, _ = BackupBundle.verify_and_load(Path(args.bundle))
+        if args.json:
+            print(json.dumps(manifest.to_dict(), indent=2))
+        else:
+            print(
+                f"VERIFIED OK: mac={manifest.mac_address} size={manifest.flash_size_bytes}B "
+                f"sha256={manifest.flash_sha256}"
+            )
+        return 0
+
     if cmd_name == "analyze-dump":
         data = Path(args.image).read_bytes()
         parts = parse_esp32_partition_table(data)
+        app_meta = extract_esp_app_metadata(data)
         if args.json:
-            print(json.dumps({"partitions": [p.to_dict() for p in parts]}, indent=2))
+            print(
+                json.dumps(
+                    {
+                        "partitions": [p.to_dict() for p in parts],
+                        "app_metadata": app_meta.to_dict() if app_meta else None,
+                    },
+                    indent=2,
+                )
+            )
         else:
+            if app_meta is not None:
+                print(
+                    f"App: {app_meta.project_name} v{app_meta.version} "
+                    f"(IDF {app_meta.idf_ver}, {app_meta.compile_date} {app_meta.compile_time})"
+                )
             for p in parts:
                 print(
                     f"{p.label:14s} type=0x{p.part_type:02x} sub=0x{p.subtype:02x} "

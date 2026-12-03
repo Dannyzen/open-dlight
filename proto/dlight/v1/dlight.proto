@@ -43,15 +43,9 @@ message DeviceInfo {
   bool running_pigweed = 7;
 }
 
-message PwmLutEntry {
-  uint32 step_index = 1;  // 0..99
-  uint32 warm_duty = 2;   // uint16
-  uint32 cool_duty = 3;   // uint16
-}
-
 message PwmLutTable {
-  uint32 table_id = 1;
-  repeated PwmLutEntry entries = 2;
+  uint32 table_id = 1;       // 0..34 (6000K down to 2600K in 100K steps)
+  bytes packed_duties = 2;   // 400 bytes: 100 x big-endian (warm_u16, cool_u16)
 }
 
 service LightingService {
