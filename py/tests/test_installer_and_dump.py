@@ -18,6 +18,7 @@ from open_dlight.installer import (
     InMemoryFlasherBackend,
     RepeatableInstaller,
     UsbOtaServer,
+    classify_radio_sdk_from_http,
     validate_esp_idf_ota_image,
 )
 
@@ -248,15 +249,27 @@ def test_screwdriver_free_usb_ota_validation_and_http_probe() -> None:
             consent_acknowledged=False,
         )
 
-    # Consented firmware server validates image and serves exact bytes
+    # Consented firmware server rejects non-ESP-IDF User-Agent (protects CviLux 50:D2:13 module
+    # if radio SoC is non-Espressif) and serves exact bytes to ESP32 HTTP Client!
+    assert classify_radio_sdk_from_http("ESP32 HTTP Client/1.0") == "esp-idf"
+    assert classify_radio_sdk_from_http("lwIP/2.1 Ameba") == "realtek-ameba"
+    assert classify_radio_sdk_from_http("") == "unknown"
+
     with UsbOtaServer(
         firmware_bytes=bytes(valid_fw),
         advertise_host="127.0.0.1",
         consent_acknowledged=True,
     ) as fw_srv:
         parsed_fw = urlparse(fw_srv.ota_url)
+        conn_bad = http.client.HTTPConnection("127.0.0.1", parsed_fw.port or 80, timeout=2.0)
+        conn_bad.request("GET", parsed_fw.path, headers={"User-Agent": "lwIP/2.1 Ameba"})
+        resp_bad = conn_bad.getresponse()
+        assert resp_bad.status == 403
+        assert resp_bad.read() == b""
+        conn_bad.close()
+
         conn_fw = http.client.HTTPConnection("127.0.0.1", parsed_fw.port or 80, timeout=2.0)
-        conn_fw.request("GET", parsed_fw.path)
+        conn_fw.request("GET", parsed_fw.path, headers={"User-Agent": "ESP32 HTTP Client/1.0"})
         resp_fw = conn_fw.getresponse()
         assert resp_fw.status == 200
         assert resp_fw.read() == bytes(valid_fw)

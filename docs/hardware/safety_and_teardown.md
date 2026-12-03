@@ -8,13 +8,11 @@
   1. **Unplugged USB-C Meter Test:** Unplug the computer, connect `24V` to the lamp, and plug a standalone USB-C voltmeter into the lamp base. If it lights up at `~5V` with no sink attached ("VBUS Hot"), hard `VBUS` backfeeding is present.
   2. **Galvanic Isolation (`ADuM3160` / `ADuM4160`):** Because the dLight runs at **USB 1.1 Full-Speed (`12 Mb/s`)**, a standard `ADuM3160` Full-Speed USB isolator provides complete `VBUS`, `GND`, `D+`, and `D-` galvanic isolation (disable/open the isolator's downstream `5V` DC-DC jumper when the lamp is powered by `24V`).
 
-## 2. Non-Destructive ESP32 Bring-Up Checklist (`Beads dl-b2c.2`)
+## 2. Division of Silicon Responsibilities & Radio Verification (`Beads dl-b2c.2`)
 
-1. Disconnect `24V` mains adapter completely.
-2. Connect a `3.3V` USB-UART adapter (`GND`, `TX`, `RX`, `IO0` bootstrap) to the internal ESP32 module pads.
-3. Capture and cryptographically verify the mandatory `4 MiB` factory backup before erasing a single sector:
-   ```sh
-   esptool.py --chip esp32 read_flash 0x000000 0x400000 ged7_stock_4mb.bin
-   cd py && uv run open-dlight analyze-dump ../ged7_stock_4mb.bin
-   ```
-4. Record the ESP32 GPIO pins for Warm PWM, Cool PWM, and the internal Megawin `MG84FL54BD` `0x55AA` bus in `targets/esp32_ged7/main/esp32_main.cc`.
+Cross-referencing FCC `2AVY2GED7` (`2412–2462 MHz` 802.11b/g/n grant, no BLE grant), `thekoma/dlight-homeassistant` (`_ged7._tcp.local.` mDNS), and our live `0x55AA` USB measurements proved:
+- **Megawin `MG84FL54BD` (8051 USB MCU) owns LED PWM + Touch + USB:** Stays enumerated and responsive (`0x0710`–`0x0715`, `0x0730`) across a full `0x0750` radio reboot (`~3.6s`), and stores the **35 × 100-step 16-bit `(warm, cool)` PWM LUTs (`0..1000` duty)**.
+- **Inter-Chip Bus = UART:** Proven by the `32`-byte Megawin bridge FIFO boundary (solved with `16 B` / `8 ms` HID report pacing) and async `0x0742` status strings (`"Connected with IP Address: ..."`).
+- **Shielded Radio Module (`MAC OUI 50:D2:13` = CviLux Corp.):** Before serving any OTA image or soldering to debug pads:
+  1. **Zero-Screwdriver Software Fingerprint (`0` bytes written):** Run `uv run open-dlight usb-ota-probe --advertise-host <shared-lan-ip>` to inspect the outbound HTTP `User-Agent` (`ESP32 HTTP Client/1.0` = Espressif ESP-IDF with custom CviLux eFuse MAC vs `lwIP`/`Ameba` = Realtek `RTL8720`). `UsbOtaServer` hard-blocks (`HTTP 403`) serving `0xE9` ESP-IDF binaries unless `detected_radio_sdk == "esp-idf"`.
+  2. **Hardware Backup Checklist (if opening base):** Disconnect `24V` mains adapter completely, photograph PCB revision & shielded module markings, and capture a SHA-256 verified `4 MiB` flash dump before writing a single sector.

@@ -318,7 +318,12 @@ def main(
                     ack.pop("deviceId", None)
                     time.sleep(max(0.0, float(args.wait_s)))
                     hits = [
-                        {"client_ip": r.client_ip, "path": r.path, "user_agent": r.user_agent}
+                        {
+                            "client_ip": r.client_ip,
+                            "path": r.path,
+                            "user_agent": r.user_agent,
+                            "detected_radio_sdk": r.detected_radio_sdk,
+                        }
                         for r in srv.requests_seen
                     ]
                 print(json.dumps({"usb_ack": ack, "http_404_hits": hits}, indent=2))

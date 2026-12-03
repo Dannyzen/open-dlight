@@ -252,11 +252,22 @@ def validate_esp_idf_ota_image(image_bytes: bytes) -> EspAppMetadata:
 
 @dataclass(frozen=True, slots=True)
 class OtaHttpRequestRecord:
-    """Recorded incoming HTTP request from the lamp's ESP32 OTA client."""
+    """Recorded incoming HTTP request from the lamp's radio OTA client."""
 
     client_ip: str
     path: str
     user_agent: str
+    detected_radio_sdk: str
+
+
+def classify_radio_sdk_from_http(user_agent: str) -> str:
+    """Identify the Wi-Fi module RTOS/SDK from its outbound HTTP OTA User-Agent."""
+    ua = user_agent.lower()
+    if "esp32 http client" in ua or "esp-idf" in ua:
+        return "esp-idf"
+    if "ameba" in ua or "lwip" in ua or "rtl87" in ua:
+        return "realtek-ameba"
+    return "unknown"
 
 
 class _ReusableTcpServer(socketserver.TCPServer):
@@ -306,15 +317,25 @@ class UsbOtaServer:
 
         class Handler(http.server.BaseHTTPRequestHandler):
             def do_GET(self) -> None:
+                ua = str(self.headers.get("User-Agent", ""))
+                sdk = classify_radio_sdk_from_http(ua)
                 records.append(
                     OtaHttpRequestRecord(
                         client_ip=str(self.client_address[0]),
                         path=self.path,
-                        user_agent=str(self.headers.get("User-Agent", "")),
+                        user_agent=ua,
+                        detected_radio_sdk=sdk,
                     )
                 )
                 if fw is None:
                     self.send_response(404, "Not Found")
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+                    return
+                if sdk != "esp-idf":
+                    # Fail closed: never stream an 0xE9 ESP-IDF image to a non-ESP-IDF radio SoC!
+                    self.send_response(403, "Forbidden Radio SDK")
                     self.send_header("Content-Length", "0")
                     self.send_header("Connection", "close")
                     self.end_headers()

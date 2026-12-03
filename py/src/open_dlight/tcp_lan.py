@@ -7,8 +7,22 @@ import struct
 from typing import Any
 
 MAX_TCP_PAYLOAD_SIZE = 10 * 1024
+DEFAULT_TCP_PORT = 3333
+UDP_DISCOVERY_PORT = 9478
+UDP_RESPONSE_PORT = 9487
+UDP_DISCOVERY_PROBE = b"476f6f676c654e50455f457269635f5761796e65"
+MDNS_SERVICE_TYPE = "_ged7._tcp.local."
+GLAMP_INSTANCE_PREFIX = "GLAMP_"
 STATUS_SUCCESS = "SUCCESS"
 _SENSITIVE_KEYS = frozenset({"password", "ssid"})
+
+
+def parse_mdns_instance_name(service_name: str) -> str:
+    """Extract the SoftAP/instance suffix from `GLAMP_<id>._ged7._tcp.local.`."""
+    instance = service_name.split(".", 1)[0]
+    if instance.upper().startswith(GLAMP_INSTANCE_PREFIX):
+        return instance[len(GLAMP_INSTANCE_PREFIX) :]
+    return instance
 
 
 def mask_sensitive_command(command: dict[str, Any]) -> dict[str, Any]:

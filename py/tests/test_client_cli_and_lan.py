@@ -28,9 +28,12 @@ from open_dlight.codec import (
 )
 from open_dlight.installer import EXPECTED_FLASH_SIZE_BYTES, BackupBundle
 from open_dlight.tcp_lan import (
+    MDNS_SERVICE_TYPE,
+    UDP_DISCOVERY_PORT,
     decode_tcp_response_frame,
     encode_tcp_command,
     mask_sensitive_command,
+    parse_mdns_instance_name,
 )
 from open_dlight.usb_hid import DLightUsbClient, MockHIDBackend
 
@@ -305,3 +308,8 @@ def test_circadian_and_lan_tcp_codec() -> None:
     bad_framed = len(bad).to_bytes(4, "big") + bad
     with pytest.raises(ValueError, match="non-SUCCESS"):
         decode_tcp_response_frame(bad_framed)
+
+    assert MDNS_SERVICE_TYPE == "_ged7._tcp.local."
+    assert UDP_DISCOVERY_PORT == 9478
+    assert parse_mdns_instance_name("GLAMP_FAKEID01._ged7._tcp.local.") == "FAKEID01"
+    assert parse_mdns_instance_name("custom_name._ged7._tcp.local.") == "custom_name"
