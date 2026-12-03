@@ -370,9 +370,10 @@ def capture_wifi_backup_and_confirm(
     bundle_path: Path,
     usb_info: DeviceInfoPayload | None = None,
     pwm_lut: list[PwmLutEntry] | None = None,
+    rollback_after_backup: bool = False,
     timeout_s: float = 20.0,
 ) -> BackupManifest:
-    """Download 4 MiB flash from `ota_1`, verify SHA-256 on disk, then disarm rollback."""
+    """Download 4 MiB flash from `ota_1`, verify SHA-256 on disk, then confirm or rollback."""
     conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
     try:
         conn.request("GET", "/api/info")
@@ -394,7 +395,7 @@ def capture_wifi_backup_and_confirm(
     finally:
         conn_bin.close()
 
-    # Fail-closed invariant: verify 4 MiB length & SHA-256 archive BEFORE confirming ota_1!
+    # Fail-closed invariant: verify 4 MiB length & SHA-256 archive BEFORE confirming/rolling back!
     manifest = BackupBundle.create(
         bundle_path=bundle_path,
         flash_bytes=flash_bytes,
@@ -403,16 +404,17 @@ def capture_wifi_backup_and_confirm(
         pwm_lut=pwm_lut,
     )
 
-    conn_confirm = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    post_path = "/api/rollback" if rollback_after_backup else "/api/confirm"
+    conn_post = http.client.HTTPConnection(host, port, timeout=timeout_s)
     try:
-        conn_confirm.request("POST", "/api/confirm")
-        confirm_resp = conn_confirm.getresponse()
-        _ = confirm_resp.read()
-        if confirm_resp.status != 200:
+        conn_post.request("POST", post_path)
+        post_resp = conn_post.getresponse()
+        _ = post_resp.read()
+        if post_resp.status != 200:
             raise BackupVerificationError(
-                f"Backup saved, but POST /api/confirm returned HTTP {confirm_resp.status}"
+                f"Backup saved, but POST {post_path} returned HTTP {post_resp.status}"
             )
     finally:
-        conn_confirm.close()
+        conn_post.close()
 
     return manifest

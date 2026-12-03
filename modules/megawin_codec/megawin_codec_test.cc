@@ -81,7 +81,10 @@ TEST(MegawinCodecTest, LengthPrefixedEsp32TunnelPayloadsRoundTripAndFailClosed) 
   EXPECT_EQ(kOpcodeGetTouchConfig, static_cast<uint16_t>(0x0730));
   EXPECT_EQ(kOpcodeSendEsp32Json, static_cast<uint16_t>(0x0741));
   EXPECT_EQ(kOpcodeEsp32JsonOrLog, static_cast<uint16_t>(0x0742));
-  EXPECT_EQ(kOpcodeRebootEsp32, static_cast<uint16_t>(0x0750));
+  EXPECT_EQ(kOpcodeStartTelemetry, static_cast<uint16_t>(0x0750));
+  EXPECT_EQ(kOpcodeEventTelemetry, static_cast<uint16_t>(0x0751));
+  EXPECT_EQ(kOpcodeRebootEsp32, static_cast<uint16_t>(0x0752));
+  EXPECT_EQ(kHidFeatureReportDfuId, static_cast<uint8_t>(0x40));
 
   constexpr std::array<uint8_t, 4> kJson = {'{', '"', 'a', '}'};
   std::array<uint8_t, 8> encoded{};

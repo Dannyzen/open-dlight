@@ -18,7 +18,7 @@ from ctypes import (
 )
 from typing import Self
 
-from .codec import PRODUCT_ID, VENDOR_ID, extract_hid_chunk_payload
+from .codec import PRODUCT_ID, VENDOR_ID, extract_hid_chunk_payload, validate_hid_output_report_id
 
 K_CF_STRING_ENCODING_UTF8 = 0x08000100
 K_CF_NUMBER_SINT32_TYPE = 3
@@ -221,6 +221,7 @@ class MacIOKitHIDBackend:
             self._cf.CFRunLoopStop(self._run_loop)
 
     def send_output_report(self, report_id: int, report_bytes: bytes) -> None:
+        validate_hid_output_report_id(report_id)
         if self._dev is None:
             raise RuntimeError("HID device is not open")
         cbuf = (c_uint8 * len(report_bytes)).from_buffer_copy(report_bytes)

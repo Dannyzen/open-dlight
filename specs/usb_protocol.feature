@@ -38,13 +38,18 @@ Feature: Google dLight 0x55AA USB HID Byte-Stream Protocol
     Given a connected lamp whose 0x0701 5th string holds its internal local_device_id
     When the client invokes send_esp32_json with commandType "QUERY_DEVICE_INFO"
     Then a 0x0741 frame is sent with a 2-byte big-endian length prefix and 16-byte paced HID chunks
-    And the client skips the first 0x0742 request echo frame
-    And returns the second 0x0742 JSON response containing swVersion and hwVersion
-    And serialized public DeviceInfo dicts continue to omit local_device_id by default
+    And the client skips the 0x0742 request echo and any unrelated commandId responses
+    And returns the matching commandId 0x0742 JSON response containing swVersion and hwVersion
+    And serialized public DeviceInfo dicts and serialization errors redact sensitive credentials
 
-  Scenario: Rebooting the ESP32 over USB (0x0750) and capturing its assigned LAN IP (0x0742)
+  Scenario: Blocking Megawin MG84FL54BD Feature Report 0x40 DFU reset hazard
+    Given any open-dlight USB HID output transport
+    When a caller attempts to transmit HID Report ID 0x40
+    Then the transport fails closed before issuing SetReport so MG84FL54BD never enters ISP DFU mode
+
+  Scenario: Rebooting the ESP32 over USB (0x0752) and capturing its assigned LAN IP (0x0742)
     Given a connected lamp on 5V USB power
     When the client invokes reboot_esp32 with wait_for_ip_s > 0
-    Then a 0x0750 frame is acknowledged with 0x07AC
+    Then a 0x0752 frame triggers esp_restart immediately without waiting for 0x07AC
     And when a subsequent 0x0742 frame arrives containing "Connected with IP Address: 192.0.2.42"
     Then reboot_esp32 returns "192.0.2.42"

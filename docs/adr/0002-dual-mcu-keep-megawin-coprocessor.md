@@ -1,11 +1,20 @@
-# ADR-0002: Keep Stock Megawin `MG84FL54BD` as Touch & USB-C Co-Processor
+# ADR-0002: Keep Stock Megawin `MG84FL54BD` (`EasyPOD_UART` v1.04) untouched as USB-HID-to-UART Bridge
 
-- **Status:** Accepted
+- **Status:** Accepted (Updated with Megawin `MG84FL54BD` A4 Datasheet + DevKit `v1.41` Proof)
 
 ## Context
-The Google dLight (`GED7`, FCC ID `2AVY2GED7`, HCC Teletron / Foxconn, granted Sep 29, 2021 + Nov 23, 2021 C2PC for `2412–2462 MHz` 802.11b/g/n) splits duties across two chips:
-1. **Megawin `MG84FL54BD` (8051 Full-Speed USB MCU):** Empirically proven on live hardware to own **all three** wired/analog peripherals—USB-C HID (`0x18d1:0x800b`), capacitive touch sensing (`0x0712` / `0x0730`), AND the **16-bit Warm/Cool LED PWM drivers** (`35 × 100` LUT tables `0x0713`–`0x0715`, `0..1000` duty), staying online continuously even while the Wi-Fi radio MCU reboots (`0x0750`).
-2. **Shielded `2.4 GHz` Wi-Fi Radio Module (`MAC OUI 50:D2:13` = CviLux Corp.):** Connected to the Megawin `MG84FL54BD` over a `32`-byte FIFO **UART** bridge (`0x0741` / `0x0742`), running `swVersion: 3.0.4` (`TCP :3333`, `UDP :9478`, mDNS `_ged7._tcp.local.`, and HTTP OTA `UPDATE`). Note that `50:D2:13` is a CviLux IEEE OUI (either custom-MAC eFuse on ESP32/ESP-IDF or an ODM Wi-Fi SoC such as Realtek Ameba); `open-dlight usb-ota-probe` fingerprints the HTTP `User-Agent` non-destructively before any OTA binary is served.
+Cross-referencing the official **Megawin `MG84FL54BD` 113-page A4 Datasheet**, **Megawin `MG84FL54B` Development Kit `v1.41`** (`EasyPOD.LIB v1.04`, `Reference Design/(1) EasyPOD_UART/FW_SampleCode`, `DFU/(1) SourceCode/DFUDlg.cpp`), and live hardware probes on `GLAMP001` (`swVersion: 3.0.4`, `hwVersion: 1.2`, FCC ID `2AVY2GED7`) establishes the exact division of silicon:
+
+1. **Megawin `MG84FL54BD` (8051 Full-Speed USB MCU = Pure Transparent `EasyPOD_UART` Bridge):**
+   - Per the Megawin datasheet, `MG84FL54BD` has **`16 KB` Flash (`0x0000..0x3FFF`)**, **`832 B` total RAM (`256 B` IRAM + `576 B` XRAM)**, **zero hardware PWM channels**, **zero ADC channels**, and **zero capacitive-touch hardware**.
+   - Its USB descriptors (`bcdUSB = 0x0110`, `bMaxPacketSize0 = 8`, `bcdDevice = 0x0104`, Consumer Control `0x0C:0x01`, `EP1 IN 0x81`, `EP3 OUT 0x03`, Report IDs `0x01..0x3F` + Feature Report `0x40`) match Megawin's **`EasyPOD_UART` (`EasyPOD.LIB v1.04`)** reference firmware field-for-field (with Google `VID=0x18D1, PID=0x800B`).
+   - `EP3 OUT` operates in Dual Buffer Mode (`RXDBM=1`, two `32 B` ping-pong FIFO banks, Datasheet Table 19-3 p.89) while `UART_Send_Data_To_Device()` busy-polls `SBUF` at `115200` baud (`P3.0/RXD`, `P3.1/TXD`, `12 MHz` crystal `+0.16%` error) before setting `RXFFRC`—explaining why `16 B` HID chunks spaced by `8 ms` achieve `0%` byte loss.
+   - **Critical Hazard Guard:** `EasyPOD.LIB` hooks HID **Feature Report `0x40`** (`DFU_Reset_To_ISP` -> `ISPCR = SWBS | MISPF | SWRST`) to enter Megawin's `2 KB` USB DFU ISP bootloader (`0x0E6A:0x030B`), and AP-memory readback is hardware-locked (`LOCK` bit). Host code must **never** transmit Report ID `0x40`.
+
+2. **Shielded `ESP32` Module (`ESP-IDF`, `ESP32 HTTP Client/1.0`, `MAC OUI 50:D2:13`):**
+   - Verified live via `open-dlight usb-ota-probe` (`User-Agent: ESP32 HTTP Client/1.0`) and `0x0752` (`esp_restart()` -> `seq` resets to `0x01` in `1.74s` -> Wi-Fi DHCP IP on `0x0742` in `~4.9s`).
+   - Owns **all** application logic: `0x55AA` UART framing, hardware capacitive touch (`TOUCH0..9`), the **`35 × 100` 16-bit Warm/Cool `LEDC` PWM LUTs (`14,000 B`)**, mDNS (`_ged7._tcp.local.:80`), `TCP :3333`, `UDP :9478`, local HTTP `:80`, and Dual-OTA (`ota_0` / `ota_1`).
 
 ## Decision
-Leave the stock Megawin `MG84FL54BD` untouched as the dedicated USB-C HID, capacitive touch, and 16-bit LED PWM co-processor, and keep `open-dlight`'s Pigweed C++20 core (`modules/megawin_codec`, `modules/lighting_engine`, `modules/rpc_service`) 100% MCU-agnostic so it compiles cleanly across both `@pigweed` Xtensa (`ESP32`) and ARM Cortex-M (`RTL8720`/Ameba) toolchains once `usb-ota-probe` or PCB inspection confirms the shielded module's silicon.
+1. Leave the stock `MG84FL54BD` (`EasyPOD_UART`) untouched and hard-block Report ID `0x40` in every Python and WebHID transport.
+2. For initial `ota_1` GPIO discovery (before `ota_1` knows the board's `ESP32` UART/Touch/LEDC pin numbers), run `open-dlight wifi-backup --rollback-after-backup` purely over Wi-Fi HTTP (`:3380`) so the lamp streams a SHA-256 verified `4 MiB` factory backup and immediately rolls back (`POST /api/rollback`) to 100% functional stock Google `v3.0.4` (`ota_0`) while we extract exact GPIO assignments offline from the dumped `ota_0` binary.

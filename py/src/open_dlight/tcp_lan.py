@@ -57,7 +57,12 @@ def mask_sensitive_command(command: dict[str, Any]) -> dict[str, Any]:
 
 def encode_tcp_command(command: dict[str, Any]) -> bytes:
     """Serialize a stock dLight TCP JSON request (unframed UTF-8 JSON)."""
-    return json.dumps(command, separators=(",", ":")).encode("utf-8")
+    try:
+        return json.dumps(command, separators=(",", ":")).encode("utf-8")
+    except TypeError:
+        raise TypeError(
+            f"Failed to serialize TCP JSON command: {mask_sensitive_command(command)!r}"
+        ) from None
 
 
 def decode_tcp_response_frame(framed_bytes: bytes) -> dict[str, Any]:
@@ -119,8 +124,9 @@ class DLightLanClient:
     def send_command(
         self, command_type: str, *, commands: list[dict[str, Any]] | None = None
     ) -> dict[str, Any]:
+        cmd_id = f"{int(time.time() * 1000)}_{secrets.token_hex(3)}"
         payload: dict[str, Any] = {
-            "commandId": f"{int(time.time() * 1000)}_{secrets.token_hex(3)}",
+            "commandId": cmd_id,
             "deviceId": self.device_id,
             "commandType": command_type,
             "commands": [] if commands is None else commands,
@@ -131,7 +137,11 @@ class DLightLanClient:
             if self._transport is not None
             else self._socket_exchange(raw_req)
         )
-        return decode_tcp_response_frame(raw_resp)
+        parsed = decode_tcp_response_frame(raw_resp)
+        resp_id = parsed.get("commandId")
+        if resp_id is not None and resp_id != cmd_id:
+            raise ValueError(f"Mismatched TCP response commandId: {resp_id!r} != {cmd_id!r}")
+        return parsed
 
     def query_device_info(self) -> dict[str, Any]:
         return self.send_command("QUERY_DEVICE_INFO")

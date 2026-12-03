@@ -34,3 +34,9 @@ Feature: Fail-Closed Repeatable Pigweed Firmware Installation and Factory Recove
     Given a newly booted Pigweed ota_1 firmware image in pending-verify state with a 60s deadline
     When 60000 milliseconds elapse without an explicit ConfirmOtaImage RPC
     Then OtaRollbackGuard triggers an automatic boot-partition rollback to stock ota_0 and reboots
+
+  Scenario: Pure-HTTP Wi-Fi backup with immediate rollback to stock Google ota_0
+    Given open_dlight_ged7 running in ota_1 before ESP32 UART GPIO pins are mapped
+    When wifi-backup runs with --rollback-after-backup over HTTP port 3380
+    Then the 4194304-byte flash image is saved and SHA-256 verified on disk without querying USB 0x55AA
+    And POST /api/rollback immediately switches otadata back to stock Google ota_0 and reboots

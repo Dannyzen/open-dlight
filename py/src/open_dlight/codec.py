@@ -23,8 +23,15 @@ OPCODE_COMMIT_LUT = 0x0715
 OPCODE_GET_TOUCH_CONFIG = 0x0730
 OPCODE_SEND_JSON = 0x0741
 OPCODE_JSON_OR_LOG = 0x0742
-OPCODE_REBOOT_ESP32 = 0x0750
+OPCODE_START_TELEMETRY = 0x0750
+OPCODE_EVENT_TELEMETRY = 0x0751
+OPCODE_REBOOT_ESP32 = 0x0752
 OPCODE_ACK = 0x07AC
+
+# Megawin MG84FL54BD EasyPOD.LIB v1.04 hooks SET_REPORT(Feature, 0x40) to set
+# ISPCR = SWBS | MISPF | SWRST (DFU ISP bootloader 0x0E6A:0x030B). Never send!
+FORBIDDEN_DFU_REPORT_ID = 0x40
+_SENSITIVE_JSON_KEYS = frozenset({"password", "ssid"})
 
 MIN_TAIL_LEN = 5
 MAX_TAIL_LEN = 1024
@@ -91,6 +98,16 @@ def crc16_xmodem(data: bytes | bytearray | memoryview) -> int:
         for _ in range(8):
             crc = ((crc << 1) ^ 0x1021) & 0xFFFF if crc & 0x8000 else (crc << 1) & 0xFFFF
     return crc
+
+
+def validate_hid_output_report_id(report_id: int) -> None:
+    """Fail closed on invalid HID Output Report IDs, specifically blocking 0x40 DFU reset."""
+    if report_id == FORBIDDEN_DFU_REPORT_ID:
+        raise ValueError(
+            "Refusing HID Report ID 0x40 (triggers MG84FL54BD EasyPOD DFU ISP bootloader)"
+        )
+    if not 1 <= report_id <= 0x3F:
+        raise ValueError(f"HID Output Report ID out of range 1..63: {report_id}")
 
 
 def extract_hid_chunk_payload(report_id: int, raw: bytes) -> bytes:
@@ -171,7 +188,11 @@ def parse_device_info(payload: bytes) -> DeviceInfoPayload:
 
 def encode_usb_json_payload(command: dict[str, object]) -> bytes:
     """Encode a JSON command dict for 0x0741 USB-to-ESP32 injection (`u16_be_len + utf8`)."""
-    raw = json.dumps(command, separators=(",", ":")).encode("utf-8")
+    try:
+        raw = json.dumps(command, separators=(",", ":")).encode("utf-8")
+    except TypeError:
+        safe = {k: ("********" if k in _SENSITIVE_JSON_KEYS else v) for k, v in command.items()}
+        raise TypeError(f"Failed to serialize USB JSON command: {safe!r}") from None
     return len(raw).to_bytes(2, "big") + raw
 
 

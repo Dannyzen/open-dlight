@@ -32,6 +32,7 @@ from .codec import (
     pack_hid_output_reports,
     parse_device_info,
     parse_pwm_lut_payload,
+    validate_hid_output_report_id,
 )
 
 
@@ -75,6 +76,7 @@ class MockHIDBackend:
         self.disconnected = True
 
     def send_output_report(self, report_id: int, report_bytes: bytes) -> None:
+        validate_hid_output_report_id(report_id)
         chunk = extract_hid_chunk_payload(report_id, report_bytes)
         for frame in self._tx_decoder.feed(chunk):
             if frame.crc_valid and self._responder is not None:
@@ -194,7 +196,11 @@ class DLightUsbClient:
                     parsed = json.loads(decode_usb_json_or_log(frame.payload))
                 except (ValueError, json.JSONDecodeError):
                     continue
-                if isinstance(parsed, dict) and "status" in parsed:
+                if (
+                    isinstance(parsed, dict)
+                    and "status" in parsed
+                    and parsed.get("commandId") == cmd_id
+                ):
                     return parsed
         raise TimeoutError(f"Timed out waiting for ESP32 0x0742 response to {command_type}")
 
@@ -224,8 +230,9 @@ class DLightUsbClient:
         return self.send_esp32_json("UPDATE", extra=extra)
 
     def reboot_esp32(self, *, wait_for_ip_s: float = 0.0) -> str | None:
-        """Reboot internal ESP32 via USB 0x0750; optionally await DHCP IP on 0x0742."""
-        self.request(OPCODE_REBOOT_ESP32, b"", expect_opcode=OPCODE_ACK)
+        """Reboot internal ESP32 via USB 0x0752 (`esp_restart()`); optionally await DHCP IP."""
+        self.poll_frames(0.01)
+        self.send(OPCODE_REBOOT_ESP32, b"")
         if wait_for_ip_s <= 0:
             return None
         prefix = "Connected with IP Address:"

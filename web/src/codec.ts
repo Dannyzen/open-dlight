@@ -20,8 +20,16 @@ export const OPCODE_COMMIT_LUT = 0x0715;
 export const OPCODE_GET_TOUCH_CONFIG = 0x0730;
 export const OPCODE_SEND_JSON = 0x0741;
 export const OPCODE_JSON_OR_LOG = 0x0742;
-export const OPCODE_REBOOT_ESP32 = 0x0750;
+export const OPCODE_START_TELEMETRY = 0x0750;
+export const OPCODE_EVENT_TELEMETRY = 0x0751;
+export const OPCODE_REBOOT_ESP32 = 0x0752;
 export const OPCODE_ACK = 0x07ac;
+
+/**
+ * Megawin MG84FL54BD EasyPOD_UART v1.04 hooks HID Feature Report 0x40 to jump
+ * into its 2 KB USB DFU ISP bootloader (0x0E6A:0x030B). Never transmit 0x40!
+ */
+export const FORBIDDEN_DFU_REPORT_ID = 0x40;
 
 const MIN_TAIL_LEN = 5;
 const MAX_TAIL_LEN = 1024;
@@ -93,6 +101,17 @@ export function buildFrame(opcode: number, payload: Uint8Array, seq: number): Ui
   out[seqOffset + 1] = (crc >> 8) & 0xff;
   out[seqOffset + 2] = crc & 0xff;
   return out;
+}
+
+export function assertSafeHidOutputReportId(reportId: number): void {
+  if (reportId === FORBIDDEN_DFU_REPORT_ID) {
+    throw new RangeError(
+      "Refusing HID Report ID 0x40 (triggers MG84FL54BD EasyPOD DFU ISP bootloader)",
+    );
+  }
+  if (reportId < 1 || reportId > 0x3f) {
+    throw new RangeError(`HID Output Report ID out of range 1..63: ${String(reportId)}`);
+  }
 }
 
 export function packHidOutputReports(

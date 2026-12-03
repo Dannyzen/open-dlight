@@ -4,14 +4,17 @@ import pytest
 
 from open_dlight.codec import (
     DEFAULT_HID_INTER_REPORT_DELAY_S,
+    FORBIDDEN_DFU_REPORT_ID,
     OPCODE_ACK,
     OPCODE_EVENT_STATE,
+    OPCODE_EVENT_TELEMETRY,
     OPCODE_GET_INFO,
     OPCODE_GET_STATE,
     OPCODE_JSON_OR_LOG,
     OPCODE_REBOOT_ESP32,
     OPCODE_SEND_JSON,
     OPCODE_SET_LUT,
+    OPCODE_START_TELEMETRY,
     FrameStreamDecoder,
     PwmLutEntry,
     build_frame,
@@ -23,6 +26,7 @@ from open_dlight.codec import (
     pack_hid_output_reports,
     parse_device_info,
     parse_pwm_lut_payload,
+    validate_hid_output_report_id,
 )
 
 
@@ -104,8 +108,25 @@ def test_device_info_parsing_and_secret_redaction() -> None:
 
     assert OPCODE_SEND_JSON == 0x0741
     assert OPCODE_JSON_OR_LOG == 0x0742
-    assert OPCODE_REBOOT_ESP32 == 0x0750
+    assert OPCODE_START_TELEMETRY == 0x0750
+    assert OPCODE_EVENT_TELEMETRY == 0x0751
+    assert OPCODE_REBOOT_ESP32 == 0x0752
+    assert FORBIDDEN_DFU_REPORT_ID == 0x40
     assert abs(DEFAULT_HID_INTER_REPORT_DELAY_S - 0.008) < 1e-9
+
+    validate_hid_output_report_id(1)
+    validate_hid_output_report_id(0x3F)
+    with pytest.raises(ValueError, match="0x40"):
+        validate_hid_output_report_id(FORBIDDEN_DFU_REPORT_ID)
+    with pytest.raises(ValueError, match="out of range"):
+        validate_hid_output_report_id(0)
+
+    # Credential redaction on serialization failure (never leak Wi-Fi secrets in tracebacks)
+    with pytest.raises(TypeError) as exc_info:
+        encode_usb_json_payload(
+            {"commandType": "SSID_CONNECT", "ssid": "MySecretNet", "password": object()}
+        )
+    assert "MySecretNet" not in str(exc_info.value)
 
     tunneled = encode_usb_json_payload({"commandType": "QUERY_DEVICE_INFO"})
     assert decode_usb_json_or_log(tunneled) == '{"commandType":"QUERY_DEVICE_INFO"}'

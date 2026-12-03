@@ -287,6 +287,7 @@ def test_wifi_backup_and_confirm_disarms_rollback_only_after_sha256_verify(
 
     fake_flash = b"\xa5" * EXPECTED_FLASH_SIZE_BYTES
     confirmed = False
+    rolled_back = False
 
     class FakeEsp32Ota1Handler(http.server.BaseHTTPRequestHandler):
         def do_GET(self) -> None:
@@ -315,10 +316,18 @@ def test_wifi_backup_and_confirm_disarms_rollback_only_after_sha256_verify(
             self.end_headers()
 
         def do_POST(self) -> None:
-            nonlocal confirmed
+            nonlocal confirmed, rolled_back
             if self.path == "/api/confirm":
                 confirmed = True
                 body = b'{"confirmed":true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/api/rollback":
+                rolled_back = True
+                body = b'{"rolling_back":true}'
                 self.send_response(200)
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
@@ -342,36 +351,9 @@ def test_wifi_backup_and_confirm_disarms_rollback_only_after_sha256_verify(
             pwm_lut=_sample_lut(),
         )
         from open_dlight.cli import main
-        from open_dlight.codec import (
-            OPCODE_ACK,
-            OPCODE_GET_INFO,
-            OPCODE_GET_LUT,
-            build_frame,
-            encode_pwm_lut_payload,
-        )
-        from open_dlight.usb_hid import MockHIDBackend
 
-        mock_hid = MockHIDBackend()
-        fields = [
-            b"GLAMP001",
-            b"GLSN00000001",
-            b"Google",
-            b"FAKEID01",
-            b"FAKETOK1",
-            b"001122334455",
-        ]
-        info_p = bytes.fromhex("01013000650065") + b"".join(bytes([len(f)]) + f for f in fields)
-        lut_p = encode_pwm_lut_payload(1, _sample_lut())
-        mock_hid.set_responder(
-            lambda op, _pl, sq: (
-                [build_frame(OPCODE_GET_INFO, info_p, sq)]
-                if op == OPCODE_GET_INFO
-                else [build_frame(OPCODE_ACK, b"", sq), build_frame(OPCODE_GET_LUT, lut_p, 1)]
-                if op == OPCODE_GET_LUT
-                else []
-            )
-        )
-
+        # wifi-backup runs purely over Wi-Fi HTTP (even when USB 0x55AA is offline in ota_1!)
+        # and supports --rollback-after-backup to return immediately to stock Google ota_0.
         cli_bundle = tmp_path / "cli_wifi.dlight-backup.tar.gz"
         assert (
             main(
@@ -383,14 +365,16 @@ def test_wifi_backup_and_confirm_disarms_rollback_only_after_sha256_verify(
                     str(port),
                     "--output",
                     str(cli_bundle),
+                    "--rollback-after-backup",
                 ],
-                hid_backend=mock_hid,
+                hid_backend=None,
             )
             == 0
         )
         srv.shutdown()
 
     assert confirmed is True
+    assert rolled_back is True
     assert manifest.flash_size_bytes == EXPECTED_FLASH_SIZE_BYTES
     re_manifest, re_bytes = BackupBundle.verify_and_load(out_bundle)
     assert re_manifest.mac_address == "00:11:22:33:44:55"

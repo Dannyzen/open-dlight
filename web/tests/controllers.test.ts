@@ -113,18 +113,30 @@ class FakeWebHidPort implements WebHidPortLike {
         this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
         this.emitFrame(buildFrame(OPCODE_GET_LUT, lut, 0xc7));
       } else if (opcode === OPCODE_REBOOT_ESP32) {
+        // Real hardware (0x0752) invokes esp_restart() immediately without 0x07AC ACK
         const msg = new TextEncoder().encode("Connected with IP Address: 192.0.2.42");
         const lp = new Uint8Array(2 + msg.length);
         lp[0] = (msg.length >> 8) & 0xff;
         lp[1] = msg.length & 0xff;
         lp.set(msg, 2);
-        this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
+        this.emitFrame(buildFrame(OPCODE_EVENT_STATE, new Uint8Array(this.state), 0x01));
         this.emitFrame(buildFrame(OPCODE_JSON_OR_LOG, lp, 0x03));
       } else if (opcode === OPCODE_SEND_JSON) {
         const payload = frame.slice(6, frame.length - 3);
         const req = JSON.parse(decodeUsbJsonOrLog(payload)) as Record<string, unknown>;
         this.emitFrame(buildFrame(OPCODE_ACK, new Uint8Array(), seq));
         this.emitFrame(buildFrame(OPCODE_JSON_OR_LOG, payload, 0x10));
+        this.emitFrame(
+          buildFrame(
+            OPCODE_JSON_OR_LOG,
+            encodeUsbJsonPayload({
+              commandId: "other_lan_client",
+              status: "SUCCESS",
+              swVersion: "0.0.0",
+            }),
+            0x11,
+          ),
+        );
         if (req["deviceId"] === "FAKETOK1") {
           const ctype = req["commandType"];
           if (ctype === "QUERY_DEVICE_INFO") {

@@ -162,7 +162,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
 
     p_reb = sub.add_parser(
-        "reboot", help="Reboot internal ESP32 over USB 0x0750 and optionally capture LAN IP."
+        "reboot", help="Reboot internal ESP32 over USB 0x0752 and optionally capture LAN IP."
     )
     p_reb.add_argument("--wait-ip", type=float, default=0.0, metavar="SECONDS")
     p_reb.add_argument("--json", action="store_true")
@@ -189,11 +189,16 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_wbak = sub.add_parser(
         "wifi-backup",
-        help="Download 4 MiB flash from open-dlight ota_1 over Wi-Fi and disarm rollback.",
+        help="Download 4 MiB flash from open-dlight ota_1 over Wi-Fi, then confirm or rollback.",
     )
     p_wbak.add_argument("--host", required=True)
     p_wbak.add_argument("--port", type=int, default=3380)
     p_wbak.add_argument("--output", type=Path, required=True)
+    p_wbak.add_argument(
+        "--rollback-after-backup",
+        action="store_true",
+        help="Immediately POST /api/rollback after SHA-256 verification to return to stock ota_0.",
+    )
 
     p_linfo = sub.add_parser(
         "lan-info",
@@ -249,6 +254,18 @@ def main(
                     f"{p.label:14s} type=0x{p.part_type:02x} sub=0x{p.subtype:02x} "
                     f"offset=0x{p.offset:06x} size={p.size}B"
                 )
+        return 0
+
+    if cmd_name == "wifi-backup":
+        # Pure Wi-Fi HTTP backup: MG84FL54BD EasyPOD_UART bridges directly to ESP32, so USB
+        # 0x55AA queries are unavailable until ota_1 knows the board's UART GPIO mapping!
+        manifest = capture_wifi_backup_and_confirm(
+            host=str(args.host),
+            port=int(args.port),
+            bundle_path=Path(args.output),
+            rollback_after_backup=bool(args.rollback_after_backup),
+        )
+        print(json.dumps(manifest.to_dict(), indent=2))
         return 0
 
     backend: HIDBackend = hid_backend if hid_backend is not None else MacIOKitHIDBackend()
@@ -378,19 +395,6 @@ def main(
                         for r in srv.requests_seen
                     ]
                 print(json.dumps({"usb_ack": ack, "ota_http_hits": hits}, indent=2))
-                return 0
-
-            if cmd_name == "wifi-backup":
-                u_info = client.get_device_info()
-                _, lut1 = client.get_pwm_lut(1)
-                manifest = capture_wifi_backup_and_confirm(
-                    host=str(args.host),
-                    port=int(args.port),
-                    bundle_path=Path(args.output),
-                    usb_info=u_info,
-                    pwm_lut=lut1,
-                )
-                print(json.dumps(manifest.to_dict(), indent=2))
                 return 0
 
             if cmd_name == "lan-info":

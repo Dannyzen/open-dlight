@@ -17,6 +17,7 @@ import {
   OPCODE_SEND_JSON,
   OPCODE_SET_STATE,
   type PwmLutEntry,
+  assertSafeHidOutputReportId,
   buildFrame,
   decodeUsbJsonOrLog,
   encodeUsbJsonPayload,
@@ -117,6 +118,7 @@ export class DLightWebHidController {
     });
 
     for (const r of packHidOutputReports(frame)) {
+      assertSafeHidOutputReportId(r.reportId);
       await this.port.sendReport(r.reportId, r.payload);
     }
     return responsePromise;
@@ -152,7 +154,12 @@ export class DLightWebHidController {
       payload,
       OPCODE_JSON_OR_LOG,
       false,
-      (f) => decodeUsbJsonOrLog(f.payload).includes('"status"'),
+      (f) => {
+        const text = decodeUsbJsonOrLog(f.payload);
+        if (!text.includes('"status"')) return false;
+        const parsed = JSON.parse(text) as Record<string, unknown>;
+        return parsed["commandId"] === commandId;
+      },
     );
     return JSON.parse(decodeUsbJsonOrLog(replyFrame.payload)) as Record<string, unknown>;
   }
@@ -179,7 +186,13 @@ export class DLightWebHidController {
   }
 
   public async rebootEsp32OverUsb(): Promise<void> {
-    await this.request(OPCODE_REBOOT_ESP32, new Uint8Array(), OPCODE_ACK);
+    const sentSeq = this.seq & 0xff;
+    this.seq = (this.seq + 1) & 0xff;
+    const frame = buildFrame(OPCODE_REBOOT_ESP32, new Uint8Array(), sentSeq);
+    for (const r of packHidOutputReports(frame)) {
+      assertSafeHidOutputReportId(r.reportId);
+      await this.port.sendReport(r.reportId, r.payload);
+    }
   }
 
   public async getState(): Promise<DLightFrame> {

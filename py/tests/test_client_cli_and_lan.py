@@ -74,18 +74,26 @@ def _make_mock_lamp() -> MockHIDBackend:
                 build_frame(OPCODE_GET_LUT, lut_payload, 0xC7),
             ]
         if opcode == OPCODE_REBOOT_ESP32:
+            # Real hardware (0x0752) calls esp_restart() without 0x07AC, then emits
+            # seq=1 0x0712, seq=2 0x0730, and seq=3 0x0742 DHCP IP announcement!
             ip_msg = b"Connected with IP Address: 192.0.2.42"
             ip_payload = len(ip_msg).to_bytes(2, "big") + ip_msg
             return [
-                build_frame(OPCODE_ACK, b"", seq),
+                build_frame(0x0712, bytes(state), 0x01),
                 build_frame(OPCODE_JSON_OR_LOG, ip_payload, 0x03),
             ]
         if opcode == OPCODE_SEND_JSON:
             req_txt = decode_usb_json_or_log(payload)
             req = json.loads(req_txt)
+            # Emit an unrelated concurrent LAN reply with different commandId first to verify
+            # strict ADR-0001 commandId correlation on USB 0x0742!
+            unrelated = encode_usb_json_payload(
+                {"commandId": "other_lan_client", "status": "SUCCESS", "swVersion": "0.0.0"}
+            )
             frames = [
                 build_frame(OPCODE_ACK, b"", seq),
                 build_frame(OPCODE_JSON_OR_LOG, payload, 0x10),
+                build_frame(OPCODE_JSON_OR_LOG, unrelated, 0x11),
             ]
             if req.get("deviceId") != "FAKETOK1":
                 return frames
@@ -286,7 +294,11 @@ def test_usb_client_off_safe_staging_and_cli_commands(
     )
     assert '"status": "SUCCESS"' in capsys.readouterr().out
 
-    # Test timeout and chunk callback on unresponsive mock
+    # MockHIDBackend also hard-rejects forbidden Megawin DFU Report ID 0x40
+    with pytest.raises(ValueError, match="0x40"):
+        mock.send_output_report(0x40, b"\x40" + b"\x00" * 7)
+
+    # Test timeout, reboot timeout (no IP event), and chunk callback on unresponsive mock
     silent_mock = MockHIDBackend()
     seen_chunks: list[int] = []
     silent_client = DLightUsbClient(silent_mock, on_chunk=lambda rid, _p: seen_chunks.append(rid))
@@ -294,6 +306,10 @@ def test_usb_client_off_safe_staging_and_cli_commands(
     with pytest.raises(TimeoutError):
         silent_client.request(OPCODE_GET_STATE, expect_opcode=OPCODE_GET_STATE, timeout_s=0.05)
     assert seen_chunks == [1]
+    # Enqueue truncated 0x0742 frame during reboot IP wait to exercise skip + None return
+    for rid, rbytes in pack_hid_output_reports(build_frame(OPCODE_JSON_OR_LOG, b"\x00", seq=0x09)):
+        silent_mock.enqueue_input_report(rid, rbytes)
+    assert silent_client.reboot_esp32(wait_for_ip_s=0.06) is None
 
 
 def test_circadian_and_lan_tcp_codec() -> None:
@@ -317,6 +333,11 @@ def test_circadian_and_lan_tcp_codec() -> None:
 
     encoded = encode_tcp_command({"commandType": "QUERY_DEVICE_STATES"})
     assert b"QUERY_DEVICE_STATES" in encoded
+    with pytest.raises(TypeError) as tcp_exc:
+        encode_tcp_command(
+            {"commandType": "SSID_CONNECT", "ssid": "TopSecretSsid", "password": object()}
+        )
+    assert "TopSecretSsid" not in str(tcp_exc.value)
 
     # Zero-length ACK payload -> synthesized SUCCESS
     assert decode_tcp_response_frame(b"\x00\x00\x00\x00") == {"status": "SUCCESS"}
@@ -426,4 +447,13 @@ def test_circadian_and_lan_tcp_codec() -> None:
     assert st_dim["states"]["brightness"] == 20
     st_off = lan.set_state(power=False)
     assert st_off["states"]["on"] is False
+
+    # Enforce ADR-0001 commandId correlation on TCP :3333 responses
+    def wrong_id_transport(_raw: bytes) -> bytes:
+        wrong = b'{"commandId":"stale_id","status":"SUCCESS"}'
+        return len(wrong).to_bytes(4, "big") + wrong
+
+    bad_id_lan = DLightLanClient("192.0.2.10", "FAKEID01", transport=wrong_id_transport)
+    with pytest.raises(ValueError, match="Mismatched TCP response commandId"):
+        bad_id_lan.query_device_info()
     _ = mock_for_lan

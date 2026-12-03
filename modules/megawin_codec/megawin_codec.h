@@ -26,8 +26,14 @@ inline constexpr uint16_t kOpcodeCommitPwmLut = 0x0715;
 inline constexpr uint16_t kOpcodeGetTouchConfig = 0x0730;
 inline constexpr uint16_t kOpcodeSendEsp32Json = 0x0741;
 inline constexpr uint16_t kOpcodeEsp32JsonOrLog = 0x0742;
-inline constexpr uint16_t kOpcodeRebootEsp32 = 0x0750;
+inline constexpr uint16_t kOpcodeStartTelemetry = 0x0750;
+inline constexpr uint16_t kOpcodeEventTelemetry = 0x0751;
+inline constexpr uint16_t kOpcodeRebootEsp32 = 0x0752;
 inline constexpr uint16_t kOpcodeAck = 0x07AC;
+
+// Megawin MG84FL54BD EasyPOD_UART v1.04 hooks HID Feature Report 0x40 to jump
+// into its 2 KB USB DFU ISP bootloader (0x0E6A:0x030B). Never transmit 0x40!
+inline constexpr uint8_t kHidFeatureReportDfuId = 0x40;
 
 inline constexpr size_t kMinTailLen = 5;
 inline constexpr size_t kMaxTailLen = 512;

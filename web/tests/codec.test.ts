@@ -1,14 +1,18 @@
 import { describe, expect, it } from "vitest";
 import {
+  FORBIDDEN_DFU_REPORT_ID,
   FrameStreamDecoder,
   OPCODE_ACK,
   OPCODE_EVENT_STATE,
+  OPCODE_EVENT_TELEMETRY,
   OPCODE_GET_INFO,
   OPCODE_GET_STATE,
   OPCODE_JSON_OR_LOG,
   OPCODE_REBOOT_ESP32,
   OPCODE_SEND_JSON,
   OPCODE_SET_LUT,
+  OPCODE_START_TELEMETRY,
+  assertSafeHidOutputReportId,
   buildFrame,
   crc16Xmodem,
   decodeUsbJsonOrLog,
@@ -111,7 +115,14 @@ describe("0x55AA TypeScript Codec", () => {
 
     expect(OPCODE_SEND_JSON).toBe(0x0741);
     expect(OPCODE_JSON_OR_LOG).toBe(0x0742);
-    expect(OPCODE_REBOOT_ESP32).toBe(0x0750);
+    expect(OPCODE_START_TELEMETRY).toBe(0x0750);
+    expect(OPCODE_EVENT_TELEMETRY).toBe(0x0751);
+    expect(OPCODE_REBOOT_ESP32).toBe(0x0752);
+    expect(FORBIDDEN_DFU_REPORT_ID).toBe(0x40);
+    assertSafeHidOutputReportId(1);
+    assertSafeHidOutputReportId(0x3f);
+    expect(() => assertSafeHidOutputReportId(0x40)).toThrow(/0x40/);
+    expect(() => assertSafeHidOutputReportId(0)).toThrow(/range/);
 
     const usbJson = encodeUsbJsonPayload({ commandType: "QUERY_DEVICE_INFO" });
     expect(decodeUsbJsonOrLog(usbJson)).toBe('{"commandType":"QUERY_DEVICE_INFO"}');

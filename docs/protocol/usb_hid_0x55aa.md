@@ -7,7 +7,7 @@
 - **USB Speed:** USB 1.1 Full-Speed (`12 Mb/s`), `bMaxPacketSize0 = 8`
 - **Interface 0:** `bInterfaceClass = 0x03` (HID), `UsagePage = 0x0C` (Consumer), `Usage = 0x01` (Consumer Control), 2 interrupt endpoints (`1 ms` interval)
 - **Report IDs `0x01..0x3F` (`1..63`):** Symmetric `Input` (`81 02`) and `Output` (`91 02`) byte-array reports where `ReportID == payload_byte_length`. This implements a variable-length serial byte-stream over 64-byte HID interrupt transfers without zero-padding ambiguity.
-- **Report ID `0x40` (`64`):** 7-byte `Feature` report (`b1 02`); `GET_REPORT` echoes the 8-byte EP0 setup buffer (`a1 01 40 03 00 00 08 00`).
+- **Report ID `0x40` (`64`):** 7-byte `Feature` report (`b1 02`). **WARNING — NEVER SEND `SET_REPORT(Feature, 0x40)`:** Per Megawin's `EasyPOD.LIB v1.04` & `USB DFU User Manual v1.11`, writing Feature Report `0x40` triggers `DFU_Reset_To_ISP` (`ISPCR = SWBS | MISPF | SWRST`), jumping the `MG84FL54BD` into its `2 KB` USB DFU ISP bootloader (`0x0E6A:0x030B`). Both `open-dlight` Python and WebHID transports fail closed (`ValueError` / `RangeError`) if Report ID `0x40` is ever requested.
 
 ## 2. Binary Frame Layout
 
@@ -34,9 +34,12 @@ N+2..3  2 B    CRC-16/XMODEM (poly=0x1021, init=0x0000, big-endian, no reflectio
 | `0x0714` | Host ↔ Lamp | Req `1 B` (`table_id`), Resp `401 B` | `0x07AC` echoes `seq`, then `0x0714` uses device rolling `seq` | `GET_PWM_LUT`: Reads 100-step big-endian Warm/Cool 16-bit duty table (`0..34`) |
 | `0x0715` | Host → Lamp | `0 B` | Echoed in `0x07AC` | `COMMIT_PWM_LUT`: Persists staged `0x0713` LUT updates to non-volatile storage |
 | `0x0730` | Host ↔ Lamp | Req `0 B`, Resp `13 B` | Echoed in `0x0730` | `GET_TOUCH_CONFIG`: Returns Megawin capacitive slider/button sensitivity parameters (`01 00 64 00 78 00 1f 00 1f 00 1f 0f 00`, aliased on `0x076E` and `0x07F2`) |
-| `0x0741` | Host → Lamp | `u16_be_len` + UTF-8 JSON | `0x07AC` ACK + `0x0742` echo + `0x0742` reply | `SEND_ESP32_JSON`: Tunnels JSON commands (`QUERY_DEVICE_INFO`, `QUERY_DEVICE_STATES`, `EXECUTE`, `SSID_CONNECT`, and Dual-OTA `UPDATE`) directly into the internal ESP32 over `5V` USB power alone! |
+| `0x0741` | Host → Lamp | `u16_be_len` + UTF-8 JSON | `0x07AC` ACK + `0x0742` echo + `0x0742` reply | `SEND_ESP32_JSON`: Tunnels JSON commands (`QUERY_DEVICE_INFO`, `QUERY_DEVICE_STATES`, `EXECUTE`, `SSID_CONNECT`, and Dual-OTA `UPDATE`) directly into the internal ESP32 over `5V` USB power alone! Correlate replies by `commandId` + `"status"` (`ADR-0001`) |
 | `0x0742` | Lamp → Host | `u16_be_len` + UTF-8 JSON/log | Device rolling `seq` | `ESP32_JSON_OR_LOG`: Streams `0x0741` echoes/responses, live LAN JSON commands, and async ESP32 status events (`"Connected with IP Address: <ip>"`) |
-| `0x0750` | Host → Lamp | `0 B` | Echoed in `0x07AC` | `REBOOT_ESP32`: Reboots the internal ESP32 (`~3.6s` boot to `0x0712` + `0x0730` + `0x0742` DHCP IP event) |
+| `0x0750` | Host → Lamp | `0 B` | Echoed in `0x07AC` | `START_TELEMETRY`: Starts periodic `2.0s` `0x0751` telemetry stream (`7 B` payload) |
+| `0x0751` | Lamp → Host | `7 B` (`01 00 00 00 00 08 00`) | Device rolling `seq` | `EVENT_TELEMETRY`: Periodic `2.0s` status frame enabled by `0x0750` |
+| `0x0752` | Host → Lamp | `0 B` | Immediate `esp_restart()` (no `0x07AC`!) | `REBOOT_ESP32`: Immediately reboots the internal ESP32 (`~1.74s` to `seq=1` `0x0712` + `seq=2` `0x0730`, `~4.9s` to `seq=3` `0x0742` DHCP IP event) |
+| `0x0753` | Host → Lamp | `0 B` | Echoed in `0x07AC` | No-op / Stop telemetry |
 | `0x07AC` | Lamp → Host | `0 B` | Echoes request `seq` | `ACK` |
 
 ## 4. USB-to-ESP32 JSON Tunnel (`0x0741` / `0x0742`) & Screwdriver-Free Dual-OTA (`UPDATE`)
