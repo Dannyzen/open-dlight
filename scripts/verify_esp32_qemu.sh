@@ -1,0 +1,84 @@
+#!/usr/bin/env bash
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Full-system Xtensa ESP32 QEMU hardware-emulation gate:
+# 1. Compiles `open_dlight_ged7` with OpenEth virtual NIC for QEMU (`build_qemu/`).
+# 2. Synthesizes a 4 MiB SPI flash image with `open_dlight_ged7` in BOTH `ota_0`
+#    and `ota_1`, boots inside `qemu-system-xtensa -machine esp32`, and forwards
+#    guest TCP :3380 -> container localhost:13380.
+# 3. Verifies live HTTP `GET /api/info`, downloads all 4,194,304 bytes from
+#    `GET /api/flash.bin` (`esp_flash_read` on emulated SPI flash!), verifies
+#    exact byte-for-byte equality, and verifies `POST /api/confirm` disarms
+#    `OtaRollbackGuard`.
+set -euo pipefail
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+IDF_IMAGE="${IDF_IMAGE:-espressif/idf:v5.3.2}"
+
+docker run --rm \
+  -v "${REPO_ROOT}:/workspace" \
+  -w /workspace/targets/esp32_ged7 \
+  "${IDF_IMAGE}" \
+  bash -lc '
+    set -euo pipefail
+    idf.py -B build_qemu -DSDKCONFIG="sdkconfig.qemu_merged" \
+      -DSDKCONFIG_DEFAULTS="sdkconfig.defaults;sdkconfig.qemu" build
+
+    esptool.py --chip esp32 merge_bin -o build_qemu/qemu_4mb.bin --fill-flash-size 4MB \
+      --flash_mode dio --flash_freq 40m --flash_size 4MB \
+      0x1000 build_qemu/bootloader/bootloader.bin \
+      0x8000 build_qemu/partition_table/partition-table.bin \
+      0xf000 build_qemu/ota_data_initial.bin \
+      0x20000 build_qemu/open_dlight_ged7.bin \
+      0x200000 build_qemu/open_dlight_ged7.bin
+
+    qemu-system-xtensa -nographic -machine esp32 \
+      -drive file=build_qemu/qemu_4mb.bin,if=mtd,format=raw \
+      -nic user,model=open_eth,hostfwd=tcp:127.0.0.1:13380-:3380 \
+      > build_qemu/qemu_console.log 2>&1 &
+    QEMU_PID=$!
+    cleanup() {
+      kill -9 "$QEMU_PID" 2>/dev/null || true
+      wait "$QEMU_PID" 2>/dev/null || true
+      rm -f build_qemu/qemu_4mb.bin sdkconfig.qemu_merged
+    }
+    trap cleanup EXIT
+
+    python3 -u - <<PY
+import json, time, urllib.request, hashlib
+
+for _ in range(40):
+    try:
+        with urllib.request.urlopen("http://127.0.0.1:13380/api/info", timeout=1.5) as r:
+            info = json.loads(r.read().decode("utf-8"))
+            break
+    except Exception:
+        time.sleep(0.25)
+else:
+    raise RuntimeError("Timed out waiting for ESP32 QEMU HTTP :3380 server")
+
+print("QEMU /api/info:", json.dumps(info))
+assert info["project"] == "open_dlight"
+assert info["flash_size_bytes"] == 4194304
+assert info["pending_verify"] is True
+
+with urllib.request.urlopen("http://127.0.0.1:13380/api/flash.bin", timeout=45.0) as r:
+    dumped = r.read()
+assert len(dumped) == 4194304, f"Expected 4194304B, got {len(dumped)}"
+disk_sha = hashlib.sha256(open("build_qemu/qemu_4mb.bin", "rb").read()).hexdigest()
+dump_sha = hashlib.sha256(dumped).hexdigest()
+print(f"QEMU 4 MiB flash readback SHA-256: {dump_sha} (disk={disk_sha})")
+assert dump_sha == disk_sha, "4 MiB flash readback must match emulated SPI flash byte-for-byte!"
+
+req = urllib.request.Request("http://127.0.0.1:13380/api/confirm", method="POST")
+with urllib.request.urlopen(req, timeout=2.0) as r:
+    conf = json.loads(r.read().decode("utf-8"))
+assert conf["confirmed"] is True
+
+with urllib.request.urlopen("http://127.0.0.1:13380/api/info", timeout=2.0) as r:
+    info2 = json.loads(r.read().decode("utf-8"))
+assert info2["pending_verify"] is False
+print("QEMU E2E PASSED: /api/info + 4 MiB SHA-256 flash dump + /api/confirm verified on Xtensa ESP32!")
+PY
+  '

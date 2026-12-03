@@ -7,8 +7,5 @@
 
 cmake_minimum_required(VERSION 3.22)
 
-set(EXTRA_COMPONENT_DIRS "${CMAKE_CURRENT_LIST_DIR}/../../modules")
-set(PARTITION_TABLE_CUSTOM_FILENAME "${CMAKE_CURRENT_LIST_DIR}/partitions_open_dlight.csv")
-
 include($ENV{IDF_PATH}/tools/cmake/project.cmake)
 project(open_dlight_ged7)

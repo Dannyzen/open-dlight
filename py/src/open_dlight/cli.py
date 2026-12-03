@@ -21,7 +21,8 @@ from .codec import (
     decode_usb_json_or_log,
 )
 from .dump_analyzer import extract_esp_app_metadata, parse_esp32_partition_table
-from .installer import BackupBundle, UsbOtaServer
+from .installer import BackupBundle, UsbOtaServer, capture_wifi_backup_and_confirm
+from .tcp_lan import DLightLanClient
 from .usb_hid import DLightUsbClient, HIDBackend
 
 
@@ -172,6 +173,34 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_probe.add_argument("--advertise-host", required=True)
     p_probe.add_argument("--wait-s", type=float, default=6.0)
+
+    p_uota = sub.add_parser(
+        "usb-ota",
+        help="Serve an 0xE9 ESP-IDF app image to inactive ota_1 via USB 0x0741 UPDATE.",
+    )
+    p_uota.add_argument("--firmware", type=Path, required=True)
+    p_uota.add_argument("--advertise-host", required=True)
+    p_uota.add_argument("--wait-s", type=float, default=15.0)
+    p_uota.add_argument(
+        "--i-accept-ota-risk",
+        action="store_true",
+        help="Explicitly authorize serving the OTA image into inactive ota_1.",
+    )
+
+    p_wbak = sub.add_parser(
+        "wifi-backup",
+        help="Download 4 MiB flash from open-dlight ota_1 over Wi-Fi and disarm rollback.",
+    )
+    p_wbak.add_argument("--host", required=True)
+    p_wbak.add_argument("--port", type=int, default=3380)
+    p_wbak.add_argument("--output", type=Path, required=True)
+
+    p_linfo = sub.add_parser(
+        "lan-info",
+        help="Query stock TCP :3333 QUERY_DEVICE_INFO + QUERY_DEVICE_STATES over LAN.",
+    )
+    p_linfo.add_argument("--host", required=True)
+    p_linfo.add_argument("--port", type=int, default=3333)
 
     return parser
 
@@ -327,6 +356,51 @@ def main(
                         for r in srv.requests_seen
                     ]
                 print(json.dumps({"usb_ack": ack, "http_404_hits": hits}, indent=2))
+                return 0
+
+            if cmd_name == "usb-ota":
+                fw_bytes = Path(args.firmware).read_bytes()
+                with UsbOtaServer(
+                    firmware_bytes=fw_bytes,
+                    advertise_host=str(args.advertise_host),
+                    consent_acknowledged=bool(args.i_accept_ota_risk),
+                ) as srv:
+                    ack = dict(client.trigger_usb_ota_update(srv.ota_url))
+                    ack.pop("deviceId", None)
+                    time.sleep(max(0.0, float(args.wait_s)))
+                    hits = [
+                        {
+                            "client_ip": r.client_ip,
+                            "path": r.path,
+                            "user_agent": r.user_agent,
+                            "detected_radio_sdk": r.detected_radio_sdk,
+                        }
+                        for r in srv.requests_seen
+                    ]
+                print(json.dumps({"usb_ack": ack, "ota_http_hits": hits}, indent=2))
+                return 0
+
+            if cmd_name == "wifi-backup":
+                u_info = client.get_device_info()
+                _, lut1 = client.get_pwm_lut(1)
+                manifest = capture_wifi_backup_and_confirm(
+                    host=str(args.host),
+                    port=int(args.port),
+                    bundle_path=Path(args.output),
+                    usb_info=u_info,
+                    pwm_lut=lut1,
+                )
+                print(json.dumps(manifest.to_dict(), indent=2))
+                return 0
+
+            if cmd_name == "lan-info":
+                lid = client.get_device_info().local_device_id
+                lan = DLightLanClient(str(args.host), lid, port=int(args.port))
+                d_info = dict(lan.query_device_info())
+                d_states = dict(lan.query_device_states())
+                d_info.pop("deviceId", None)
+                d_states.pop("deviceId", None)
+                print(json.dumps({"info": d_info, "states": d_states}, indent=2))
                 return 0
 
             # Default: monitor mode

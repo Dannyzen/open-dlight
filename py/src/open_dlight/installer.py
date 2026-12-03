@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import http.client
 import http.server
 import io
 import json
@@ -360,3 +361,58 @@ class UsbOtaServer:
             self._httpd.shutdown()
             self._httpd.server_close()
             self._httpd = None
+
+
+def capture_wifi_backup_and_confirm(
+    *,
+    host: str,
+    port: int = 3380,
+    bundle_path: Path,
+    usb_info: DeviceInfoPayload | None = None,
+    pwm_lut: list[PwmLutEntry] | None = None,
+    timeout_s: float = 20.0,
+) -> BackupManifest:
+    """Download 4 MiB flash from `ota_1`, verify SHA-256 on disk, then disarm rollback."""
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        conn.request("GET", "/api/info")
+        info_resp = conn.getresponse()
+        if info_resp.status != 200:
+            raise BackupVerificationError(f"GET /api/info failed with HTTP {info_resp.status}")
+        info_obj = json.loads(info_resp.read().decode("utf-8"))
+        mac_address = str(info_obj.get("mac_address", ""))
+    finally:
+        conn.close()
+
+    conn_bin = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        conn_bin.request("GET", "/api/flash.bin")
+        bin_resp = conn_bin.getresponse()
+        if bin_resp.status != 200:
+            raise BackupVerificationError(f"GET /api/flash.bin failed with HTTP {bin_resp.status}")
+        flash_bytes = bin_resp.read()
+    finally:
+        conn_bin.close()
+
+    # Fail-closed invariant: verify 4 MiB length & SHA-256 archive BEFORE confirming ota_1!
+    manifest = BackupBundle.create(
+        bundle_path=bundle_path,
+        flash_bytes=flash_bytes,
+        mac_address=mac_address,
+        usb_info=usb_info,
+        pwm_lut=pwm_lut,
+    )
+
+    conn_confirm = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        conn_confirm.request("POST", "/api/confirm")
+        confirm_resp = conn_confirm.getresponse()
+        _ = confirm_resp.read()
+        if confirm_resp.status != 200:
+            raise BackupVerificationError(
+                f"Backup saved, but POST /api/confirm returned HTTP {confirm_resp.status}"
+            )
+    finally:
+        conn_confirm.close()
+
+    return manifest

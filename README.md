@@ -36,11 +36,13 @@ pnpm install --frozen-lockfile
 pnpm dev
 ```
 
-### 3. Pigweed Bzlmod Build (`./bazelw`)
+### 3. Pigweed Bzlmod Build & Hermetic ESP32 QEMU Verification
 ```sh
 ./bazelw build //proto/... //modules/... //targets/host_simulator/...
 ./bazelw test //:unit_tests
 ./bazelw run //:simulator
+./scripts/build_esp32_idf.sh
+./scripts/verify_esp32_qemu.sh
 ```
 
 ### 4. Multi-Session Task Tracking (`Beads`)

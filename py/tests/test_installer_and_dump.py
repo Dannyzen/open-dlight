@@ -18,6 +18,7 @@ from open_dlight.installer import (
     InMemoryFlasherBackend,
     RepeatableInstaller,
     UsbOtaServer,
+    capture_wifi_backup_and_confirm,
     classify_radio_sdk_from_http,
     validate_esp_idf_ota_image,
 )
@@ -274,3 +275,143 @@ def test_screwdriver_free_usb_ota_validation_and_http_probe() -> None:
         assert resp_fw.status == 200
         assert resp_fw.read() == bytes(valid_fw)
         conn_fw.close()
+
+
+def test_wifi_backup_and_confirm_disarms_rollback_only_after_sha256_verify(
+    tmp_path: Path,
+) -> None:
+    import http.server
+    import json
+    import socketserver
+    import threading
+
+    fake_flash = b"\xa5" * EXPECTED_FLASH_SIZE_BYTES
+    confirmed = False
+
+    class FakeEsp32Ota1Handler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            if self.path == "/api/info":
+                body = json.dumps(
+                    {
+                        "mac_address": "00:11:22:33:44:55",
+                        "running_partition": "ota_1",
+                        "pending_verify": True,
+                    }
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if self.path == "/api/flash.bin":
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(fake_flash)))
+                self.end_headers()
+                self.wfile.write(fake_flash)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_POST(self) -> None:
+            nonlocal confirmed
+            if self.path == "/api/confirm":
+                confirmed = True
+                body = b'{"confirmed":true}'
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+    with socketserver.TCPServer(("127.0.0.1", 0), FakeEsp32Ota1Handler) as srv:
+        port = srv.server_address[1]
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        out_bundle = tmp_path / "ota1_wifi.dlight-backup.tar.gz"
+        manifest = capture_wifi_backup_and_confirm(
+            host="127.0.0.1",
+            port=port,
+            bundle_path=out_bundle,
+            usb_info=_sample_info(),
+            pwm_lut=_sample_lut(),
+        )
+        from open_dlight.cli import main
+        from open_dlight.codec import (
+            OPCODE_ACK,
+            OPCODE_GET_INFO,
+            OPCODE_GET_LUT,
+            build_frame,
+            encode_pwm_lut_payload,
+        )
+        from open_dlight.usb_hid import MockHIDBackend
+
+        mock_hid = MockHIDBackend()
+        fields = [
+            b"GLAMP001",
+            b"GLSN00000001",
+            b"Google",
+            b"FAKEID01",
+            b"FAKETOK1",
+            b"001122334455",
+        ]
+        info_p = bytes.fromhex("01013000650065") + b"".join(bytes([len(f)]) + f for f in fields)
+        lut_p = encode_pwm_lut_payload(1, _sample_lut())
+        mock_hid.set_responder(
+            lambda op, _pl, sq: (
+                [build_frame(OPCODE_GET_INFO, info_p, sq)]
+                if op == OPCODE_GET_INFO
+                else [build_frame(OPCODE_ACK, b"", sq), build_frame(OPCODE_GET_LUT, lut_p, 1)]
+                if op == OPCODE_GET_LUT
+                else []
+            )
+        )
+
+        cli_bundle = tmp_path / "cli_wifi.dlight-backup.tar.gz"
+        assert (
+            main(
+                [
+                    "wifi-backup",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--output",
+                    str(cli_bundle),
+                ],
+                hid_backend=mock_hid,
+            )
+            == 0
+        )
+        srv.shutdown()
+
+    assert confirmed is True
+    assert manifest.flash_size_bytes == EXPECTED_FLASH_SIZE_BYTES
+    re_manifest, re_bytes = BackupBundle.verify_and_load(out_bundle)
+    assert re_manifest.mac_address == "00:11:22:33:44:55"
+    assert re_bytes == fake_flash
+
+    # Verify fail-closed error handling if /api/info returns non-200
+    class FailInfoHandler(http.server.BaseHTTPRequestHandler):
+        def do_GET(self) -> None:
+            self.send_response(503)
+            self.end_headers()
+
+        def log_message(self, _fmt: str, *_args: object) -> None:
+            return
+
+    with socketserver.TCPServer(("127.0.0.1", 0), FailInfoHandler) as bad_srv:
+        bport = bad_srv.server_address[1]
+        threading.Thread(target=bad_srv.serve_forever, daemon=True).start()
+        with pytest.raises(BackupVerificationError, match="HTTP 503"):
+            capture_wifi_backup_and_confirm(
+                host="127.0.0.1",
+                port=bport,
+                bundle_path=tmp_path / "never.tar.gz",
+            )
+        bad_srv.shutdown()

@@ -3,7 +3,11 @@
 from __future__ import annotations
 
 import json
+import secrets
+import socket
 import struct
+import time
+from collections.abc import Callable
 from typing import Any
 
 MAX_TCP_PAYLOAD_SIZE = 10 * 1024
@@ -23,6 +27,25 @@ def parse_mdns_instance_name(service_name: str) -> str:
     if instance.upper().startswith(GLAMP_INSTANCE_PREFIX):
         return instance[len(GLAMP_INSTANCE_PREFIX) :]
     return instance
+
+
+def parse_mdns_txt_records(records: list[str]) -> dict[str, str]:
+    """Parse `_ged7._tcp.local.` TXT key=value pairs (`HW`, `FW`, `MAC`, `Model`)."""
+    raw_map: dict[str, str] = {}
+    for entry in records:
+        if "=" in entry:
+            k, v = entry.split("=", 1)
+            raw_map[k.strip()] = v.strip()
+    mac_raw = raw_map.get("MAC", "")
+    mac_fmt = (
+        ":".join(mac_raw[i : i + 2] for i in range(0, 12, 2)) if len(mac_raw) == 12 else mac_raw
+    )
+    return {
+        "hw_version": raw_map.get("HW", ""),
+        "sw_version": raw_map.get("FW", ""),
+        "mac_address": mac_fmt,
+        "model": raw_map.get("Model", ""),
+    }
 
 
 def mask_sensitive_command(command: dict[str, Any]) -> dict[str, Any]:
@@ -53,3 +76,88 @@ def decode_tcp_response_frame(framed_bytes: bytes) -> dict[str, Any]:
     if parsed.get("status") != STATUS_SUCCESS:
         raise ValueError(f"Device returned non-SUCCESS status: {parsed.get('status')!r}")
     return parsed
+
+
+class DLightLanClient:
+    """Short-lived single-connection TCP (:3333) client with off-safe staging guard."""
+
+    def __init__(
+        self,
+        host: str,
+        device_id: str,
+        *,
+        port: int = DEFAULT_TCP_PORT,
+        timeout_s: float = 4.0,
+        transport: Callable[[bytes], bytes] | None = None,
+    ) -> None:
+        self.host = host
+        self.device_id = device_id
+        self.port = port
+        self.timeout_s = timeout_s
+        self._transport = transport
+
+    def _socket_exchange(self, raw_request: bytes) -> bytes:
+        with socket.create_connection((self.host, self.port), timeout=self.timeout_s) as sock:
+            sock.sendall(raw_request)
+            hdr = b""
+            while len(hdr) < 4:
+                chunk = sock.recv(4 - len(hdr))
+                if not chunk:
+                    raise ConnectionError("Socket closed before 4-byte response header")
+                hdr += chunk
+            (plen,) = struct.unpack(">I", hdr)
+            if plen > MAX_TCP_PAYLOAD_SIZE:
+                raise ValueError(f"Payload length {plen} exceeds {MAX_TCP_PAYLOAD_SIZE}")
+            body = b""
+            while len(body) < plen:
+                chunk = sock.recv(plen - len(body))
+                if not chunk:
+                    raise ConnectionError("Socket closed mid-payload")
+                body += chunk
+            return hdr + body
+
+    def send_command(
+        self, command_type: str, *, commands: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "commandId": f"{int(time.time() * 1000)}_{secrets.token_hex(3)}",
+            "deviceId": self.device_id,
+            "commandType": command_type,
+            "commands": [] if commands is None else commands,
+        }
+        raw_req = encode_tcp_command(payload)
+        raw_resp = (
+            self._transport(raw_req)
+            if self._transport is not None
+            else self._socket_exchange(raw_req)
+        )
+        return decode_tcp_response_frame(raw_resp)
+
+    def query_device_info(self) -> dict[str, Any]:
+        return self.send_command("QUERY_DEVICE_INFO")
+
+    def query_device_states(self) -> dict[str, Any]:
+        return self.send_command("QUERY_DEVICE_STATES")
+
+    def set_state(
+        self,
+        *,
+        power: bool | None = None,
+        brightness: int | None = None,
+        color_temp_kelvin: int | None = None,
+    ) -> dict[str, Any]:
+        if power is None and (brightness is not None or color_temp_kelvin is not None):
+            cur = self.query_device_states().get("states", {})
+            if not cur.get("on", False):
+                raise RuntimeError(
+                    "Refusing off-state EXECUTE: stock TCP firmware turns lamp ON; "
+                    "use USB 0x0710 or pass power=True"
+                )
+        items: list[dict[str, Any]] = []
+        if power is not None:
+            items.append({"on": power})
+        if brightness is not None:
+            items.append({"brightness": max(1, min(100, brightness))})
+        if color_temp_kelvin is not None:
+            items.append({"color": {"temperature": max(2600, min(6000, color_temp_kelvin))}})
+        return self.send_command("EXECUTE", commands=items)

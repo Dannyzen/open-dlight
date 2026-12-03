@@ -30,10 +30,12 @@ from open_dlight.installer import EXPECTED_FLASH_SIZE_BYTES, BackupBundle
 from open_dlight.tcp_lan import (
     MDNS_SERVICE_TYPE,
     UDP_DISCOVERY_PORT,
+    DLightLanClient,
     decode_tcp_response_frame,
     encode_tcp_command,
     mask_sensitive_command,
     parse_mdns_instance_name,
+    parse_mdns_txt_records,
 )
 from open_dlight.usb_hid import DLightUsbClient, MockHIDBackend
 
@@ -259,6 +261,31 @@ def test_usb_client_off_safe_staging_and_cli_commands(
     )
     assert '"status": "SUCCESS"' in capsys.readouterr().out
 
+    fw_file = tmp_path / "ota1_app.bin"
+    fw_buf = bytearray(512)
+    fw_buf[0] = 0xE9
+    fw_buf[0x20:0x24] = (0xABCD5432).to_bytes(4, "little")
+    fw_buf[0x30:0x36] = b"0.2.0\x00"
+    fw_buf[0x50:0x5C] = b"open_dlight\x00"
+    fw_file.write_bytes(fw_buf)
+    assert (
+        main(
+            [
+                "usb-ota",
+                "--firmware",
+                str(fw_file),
+                "--advertise-host",
+                "127.0.0.1",
+                "--wait-s",
+                "0.02",
+                "--i-accept-ota-risk",
+            ],
+            hid_backend=mock,
+        )
+        == 0
+    )
+    assert '"status": "SUCCESS"' in capsys.readouterr().out
+
     # Test timeout and chunk callback on unresponsive mock
     silent_mock = MockHIDBackend()
     seen_chunks: list[int] = []
@@ -313,3 +340,90 @@ def test_circadian_and_lan_tcp_codec() -> None:
     assert UDP_DISCOVERY_PORT == 9478
     assert parse_mdns_instance_name("GLAMP_FAKEID01._ged7._tcp.local.") == "FAKEID01"
     assert parse_mdns_instance_name("custom_name._ged7._tcp.local.") == "custom_name"
+
+    txt = parse_mdns_txt_records(["HW=1.2", "MAC=001122334455", "FW=3.0.4", "Model=GLAMP001"])
+    assert txt == {
+        "hw_version": "1.2",
+        "mac_address": "00:11:22:33:44:55",
+        "sw_version": "3.0.4",
+        "model": "GLAMP001",
+    }
+
+    # Test DLightLanClient with deterministic in-memory fake roundtripper + off-safe staging!
+    lan_state: dict[str, object] = {
+        "on": False,
+        "brightness": 80,
+        "color": {"temperature": 4000},
+    }
+    sent_commands: list[dict[str, object]] = []
+
+    def fake_tcp_exchange(raw_req: bytes) -> bytes:
+        cmd = json.loads(raw_req.decode("utf-8"))
+        sent_commands.append(cmd)
+        ctype = cmd["commandType"]
+        if ctype == "QUERY_DEVICE_INFO":
+            resp: dict[str, object] = {
+                "commandId": cmd["commandId"],
+                "status": "SUCCESS",
+                "swVersion": "3.0.4",
+                "hwVersion": "1.2",
+                "deviceModel": "GLAMP001",
+            }
+        elif ctype == "QUERY_DEVICE_STATES":
+            resp = {"commandId": cmd["commandId"], "status": "SUCCESS", "states": dict(lan_state)}
+        elif ctype == "EXECUTE":
+            for item in cmd["commands"]:
+                if "on" in item:
+                    lan_state["on"] = bool(item["on"])
+                if "brightness" in item:
+                    lan_state["brightness"] = int(item["brightness"])
+                if "color" in item:
+                    lan_state["color"] = dict(item["color"])
+            resp = {"commandId": cmd["commandId"], "status": "SUCCESS", "states": dict(lan_state)}
+        else:
+            resp = {"status": "ERROR"}
+        raw_resp = json.dumps(resp, separators=(",", ":")).encode("utf-8")
+        return len(raw_resp).to_bytes(4, "big") + raw_resp
+
+    lan = DLightLanClient("192.0.2.10", "FAKEID01", transport=fake_tcp_exchange)
+    assert lan.query_device_info()["swVersion"] == "3.0.4"
+    # Off-safe staging on LAN: when lamp is OFF and power=None, do NOT send brightness/temp
+    # on stock TCP (which would force the lamp ON in stock firmware v3.0.4)!
+    with pytest.raises(RuntimeError, match="stock TCP firmware turns lamp ON"):
+        lan.set_state(power=None, brightness=30)
+    # Turning ON explicitly succeeds cleanly
+    st_after = lan.set_state(power=True, brightness=45, color_temp_kelvin=3200)
+    assert st_after["states"]["on"] is True
+    assert st_after["states"]["brightness"] == 45
+
+    # Test real loopback TCP socket exchange in DLightLanClient + lan-info CLI
+    import socketserver
+    import threading
+
+    class LoopbackDLightTcpHandler(socketserver.BaseRequestHandler):
+        def handle(self) -> None:
+            raw_req = self.request.recv(4096)
+            self.request.sendall(fake_tcp_exchange(raw_req))
+
+    mock_for_lan = _make_mock_lamp()
+    with socketserver.TCPServer(("127.0.0.1", 0), LoopbackDLightTcpHandler) as tcp_srv:
+        tport = tcp_srv.server_address[1]
+        threading.Thread(target=tcp_srv.serve_forever, daemon=True).start()
+        real_sock_lan = DLightLanClient("127.0.0.1", "FAKETOK1", port=tport)
+        assert real_sock_lan.query_device_info()["deviceModel"] == "GLAMP001"
+        assert real_sock_lan.query_device_states()["status"] == "SUCCESS"
+        assert (
+            main(
+                ["lan-info", "--host", "127.0.0.1", "--port", str(tport)],
+                hid_backend=mock_for_lan,
+            )
+            == 0
+        )
+        tcp_srv.shutdown()
+
+    # Exercise set_state branches when lamp is already ON (power=None updates brightness only)
+    st_dim = lan.set_state(power=None, brightness=20)
+    assert st_dim["states"]["brightness"] == 20
+    st_off = lan.set_state(power=False)
+    assert st_off["states"]["on"] is False
+    _ = mock_for_lan
