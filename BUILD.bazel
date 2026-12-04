@@ -1,0 +1,18 @@
+# Copyright 2026 The open-dlight Authors
+# SPDX-License-Identifier: Apache-2.0
+
+package(default_visibility = ["//visibility:public"])
+
+alias(
+    name = "simulator",
+    actual = "//targets/host_simulator:simulator",
+)
+
+test_suite(
+    name = "unit_tests",
+    tests = [
+        "//modules/lighting_engine:lighting_engine_test",
+        "//modules/megawin_codec:megawin_codec_test",
+        "//modules/rpc_service:rpc_service_test",
+    ],
+)

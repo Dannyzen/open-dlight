@@ -1,0 +1,125 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+      - "feat/**"
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-sdk:
+    name: Python SDK, CLI & MCP (${{ matrix.os }}, >=95% cov)
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    defaults:
+      run:
+        working-directory: py
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: "py/uv.lock"
+      - name: Install dependencies (frozen lockfile)
+        run: uv sync --frozen
+      - name: Ruff lint & format check
+        run: |
+          uv run ruff check src tests
+          uv run ruff format --check src tests
+      - name: Strict mypy typecheck
+        run: uv run mypy src tests
+      - name: Pytest with >=95% branch+statement coverage gate
+        run: uv run pytest --cov=open_dlight --cov-report=json:coverage.json --cov-report=term-missing
+
+  web-studio:
+    name: WebHID Studio & WebSerial Installer (>=95% cov)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: web
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: "pnpm"
+          cache-dependency-path: "web/pnpm-lock.yaml"
+      - name: Install dependencies (frozen lockfile)
+        run: pnpm install --frozen-lockfile
+      - name: TypeScript strict typecheck
+        run: pnpm typecheck
+      - name: ESLint check
+        run: pnpm lint
+      - name: Vitest with >=95% coverage gate
+        run: pnpm test:coverage
+      - name: Production Vite bundle build
+        run: pnpm build
+
+  rust-kernel-core:
+    name: "#![no_std] Rust pw_kernel Core"
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rust/dlight_pw_kernel_core
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Rustfmt check
+        run: cargo fmt --check
+      - name: Clippy (-D warnings)
+        run: cargo clippy --all-targets -- -D warnings
+      - name: Unit & integration tests (--locked)
+        run: cargo test --locked
+
+  cpp-portable-core:
+    name: C++20 Pigweed Portable Modules & Host Simulator (ASan + UBSan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build & run C++20 unit test suites + host simulator with ASan/UBSan
+        run: |
+          mkdir -p /tmp/open_dlight_ci
+          CXX_FLAGS="-std=c++20 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -DOPEN_DLIGHT_STANDALONE_TEST -I."
+          clang++ $CXX_FLAGS \
+            modules/megawin_codec/megawin_codec.cc \
+            modules/megawin_codec/megawin_codec_test.cc \
+            -o /tmp/open_dlight_ci/megawin_codec_test
+          /tmp/open_dlight_ci/megawin_codec_test
+
+          clang++ $CXX_FLAGS \
+            modules/lighting_engine/lighting_engine.cc \
+            modules/lighting_engine/lighting_engine_test.cc \
+            -o /tmp/open_dlight_ci/lighting_engine_test
+          /tmp/open_dlight_ci/lighting_engine_test
+
+          clang++ $CXX_FLAGS \
+            modules/megawin_codec/megawin_codec.cc \
+            modules/lighting_engine/lighting_engine.cc \
+            modules/rpc_service/rpc_service.cc \
+            modules/rpc_service/rpc_service_test.cc \
+            -o /tmp/open_dlight_ci/rpc_service_test
+          /tmp/open_dlight_ci/rpc_service_test
+
+          clang++ -std=c++20 -Wall -Wextra -Wpedantic -Werror -fsanitize=address,undefined -I. \
+            modules/megawin_codec/megawin_codec.cc \
+            modules/lighting_engine/lighting_engine.cc \
+            modules/rpc_service/rpc_service.cc \
+            targets/host_simulator/main.cc \
+            -o /tmp/open_dlight_ci/host_simulator
+          /tmp/open_dlight_ci/host_simulator
