@@ -1,6 +1,7 @@
-# Bazel / Bazelisk / ESP-IDF build outputs
+# Bazel / Bazelisk / ESP-IDF / Rust Cargo build outputs
 /bazel-*
 /.cache/
+rust/**/target/
 targets/esp32_ged7/build/
 targets/esp32_ged7/build_qemu/
 targets/esp32_ged7/sdkconfig

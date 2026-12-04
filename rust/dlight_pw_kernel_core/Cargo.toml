@@ -1,0 +1,15 @@
+[package]
+name = "dlight_pw_kernel_core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.81"
+license = "Apache-2.0"
+description = "Memory-safe #![no_std] deterministic tick scheduler, 14W thermal guard, and temporal tunable-white waveform engine aligned with Pigweed pw_kernel for Google dLight (GED7)."
+
+[lib]
+name = "dlight_pw_kernel_core"
+crate-type = ["rlib"]
+
+[features]
+default = ["ffi"]
+ffi = []

@@ -12,6 +12,7 @@ idf_component_register(
         "../../.."
     REQUIRES
         app_update
+        driver
         esp_eth
         esp_event
         esp_http_server

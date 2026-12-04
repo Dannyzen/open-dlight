@@ -22,6 +22,13 @@ from .codec import (
     decode_usb_json_or_log,
 )
 from .installer import BackupBundle, UsbOtaServer, capture_wifi_backup_and_confirm
+from .mcp_server import (
+    AGENT_SIGNAL_PRESETS,
+    AgentLampDriver,
+    McpStdioServer,
+    StandaloneHttpLampDriver,
+    UsbHidLampDriver,
+)
 from .tcp_lan import DLightLanClient
 from .usb_hid import DLightUsbClient, HIDBackend
 
@@ -207,6 +214,26 @@ def build_parser() -> argparse.ArgumentParser:
     p_linfo.add_argument("--host", required=True)
     p_linfo.add_argument("--port", type=int, default=3333)
 
+    p_fx = sub.add_parser(
+        "fx",
+        help="Trigger a semantic Tunable-White agent effect over standalone HTTP :3380 or USB.",
+    )
+    p_fx.add_argument("event", choices=list(AGENT_SIGNAL_PRESETS.keys()))
+    p_fx.add_argument("--host", default=None, help="Standalone Pigweed lamp IP (default: USB HID).")
+    p_fx.add_argument("--port", type=int, default=3380)
+    p_fx.add_argument("--cycles", type=int, default=None)
+    p_fx.add_argument("--step-delay", type=float, default=0.09)
+    p_fx.add_argument("--json", action="store_true")
+
+    p_mcp = sub.add_parser(
+        "mcp",
+        help="Run the Model Context Protocol (MCP) JSON-RPC 2.0 server over stdio for AI agents.",
+    )
+    p_mcp.add_argument(
+        "--host", default=None, help="Standalone Pigweed lamp IP (default: USB HID)."
+    )
+    p_mcp.add_argument("--port", type=int, default=3380)
+
     return parser
 
 
@@ -263,6 +290,25 @@ def main(
 
     backend: HIDBackend = hid_backend if hid_backend is not None else MacIOKitHIDBackend()
     use_color = sys.stdout.isatty() and not getattr(args, "json", False)
+
+    if cmd_name in ("fx", "mcp"):
+        driver: AgentLampDriver = (
+            StandaloneHttpLampDriver(str(args.host), port=int(args.port))
+            if args.host
+            else UsbHidLampDriver(
+                backend,
+                step_delay_s=float(getattr(args, "step_delay", 0.09)),
+            )
+        )
+        if cmd_name == "mcp":
+            McpStdioServer(driver).serve_streams(sys.stdin, sys.stdout)
+            return 0
+        res_fx = driver.signal_event(str(args.event), cycles=args.cycles)
+        if args.json:
+            print(json.dumps(res_fx, indent=2))
+        else:
+            print(f"Triggered {args.event}: {json.dumps(res_fx)}")
+        return 0
 
     try:
         with backend as active:

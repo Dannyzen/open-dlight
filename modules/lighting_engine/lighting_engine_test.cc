@@ -69,6 +69,69 @@ TEST(LightingEngineTest, SyncFromMegawinSliderUpdatesKelvinAndState) {
   EXPECT_TRUE(st.cool_pwm_permille > 0);
 }
 
+TEST(LightingEngineTest, ThermalEnvelopeAndTemporalWaveformsRestoreBaseline) {
+  LightingEngine engine;
+  for (uint16_t bri = 0; bri <= 100; bri += 10) {
+    for (uint16_t k = 2600; k <= 6000; k += 200) {
+      StatePatch p{};
+      p.has_on = true;
+      p.on = true;
+      p.has_brightness = true;
+      p.brightness_pct = static_cast<uint8_t>(bri);
+      p.has_kelvin = true;
+      p.color_temp_kelvin = k;
+      const auto s = engine.ApplyPatch(p);
+      EXPECT_TRUE(static_cast<uint32_t>(s.warm_pwm_permille) +
+                      static_cast<uint32_t>(s.cool_pwm_permille) <=
+                  kMaxCombinedPermille);
+      EXPECT_TRUE(s.ledc_warm_10bit <= kMaxLedc10Bit);
+      EXPECT_TRUE(s.ledc_cool_10bit <= kMaxLedc10Bit);
+    }
+  }
+
+  // Set baseline 3000K @ 35% ON, run 2-cycle 6000K DoublePulse, verify restore.
+  StatePatch base{};
+  base.has_on = true;
+  base.on = true;
+  base.has_brightness = true;
+  base.brightness_pct = 35;
+  base.has_kelvin = true;
+  base.color_temp_kelvin = 3000;
+  (void)engine.ApplyPatch(base);
+
+  const auto wf0 =
+      engine.StartWaveform(WaveformKind::kDoublePulse, 6000, 95, 1000, 2);
+  EXPECT_EQ(wf0.active_waveform, WaveformKind::kDoublePulse);
+  const auto peak = engine.Tick(100);
+  EXPECT_TRUE(peak.ledc_cool_10bit > 400);
+  const auto done = engine.Tick(1950);
+  EXPECT_EQ(done.active_waveform, WaveformKind::kNone);
+  EXPECT_EQ(done.color_temp_kelvin, static_cast<uint16_t>(3000));
+  EXPECT_EQ(done.brightness_pct, static_cast<uint8_t>(35));
+
+  // Verify Breathe, Candle, PomodoroWarmdown, and Sunrise waveforms.
+  (void)engine.StartWaveform(WaveformKind::kBreathe, 2700, 80, 1000, 0);
+  EXPECT_TRUE(engine.Tick(250).warm_pwm_permille > 0);
+  (void)engine.StartWaveform(WaveformKind::kCandle, 2600, 50, 800, 0);
+  EXPECT_TRUE(engine.Tick(100).warm_pwm_permille > 0);
+  (void)engine.StartWaveform(WaveformKind::kPomodoroWarmdown, 2800, 70, 2000, 1);
+  EXPECT_TRUE(engine.Tick(1000).color_temp_kelvin < 5600);
+  (void)engine.StartWaveform(WaveformKind::kSunrise, 5200, 90, 1000, 1);
+  const auto sun_done = engine.Tick(1000);
+  EXPECT_EQ(sun_done.active_waveform, WaveformKind::kNone);
+  EXPECT_TRUE(sun_done.on);
+  EXPECT_EQ(sun_done.color_temp_kelvin, static_cast<uint16_t>(5200));
+  EXPECT_EQ(sun_done.brightness_pct, static_cast<uint8_t>(90));
+
+  uint16_t w = 900;
+  uint16_t c = 900;
+  LightingEngine::ClampThermalEnvelope(w, c);
+  EXPECT_TRUE(static_cast<uint32_t>(w) + static_cast<uint32_t>(c) <=
+              kMaxCombinedPermille);
+  EXPECT_EQ(LightingEngine::PermilleToLedc10Bit(1), static_cast<uint16_t>(1));
+  EXPECT_EQ(LightingEngine::PermilleToLedc10Bit(1050), kMaxLedc10Bit);
+}
+
 }  // namespace
 }  // namespace open_dlight::lighting
 

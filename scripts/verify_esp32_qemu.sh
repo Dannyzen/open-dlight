@@ -79,6 +79,38 @@ assert conf["confirmed"] is True
 with urllib.request.urlopen("http://127.0.0.1:13380/api/info", timeout=2.0) as r:
     info2 = json.loads(r.read().decode("utf-8"))
 assert info2["pending_verify"] is False
-print("QEMU E2E PASSED: /api/info + 4 MiB SHA-256 flash dump + /api/confirm verified on Xtensa ESP32!")
+
+# Verify standalone lighting state & non-blocking temporal waveform endpoints on ESP32!
+st_req = urllib.request.Request(
+    "http://127.0.0.1:13380/api/state",
+    data=json.dumps({"on": True, "brightness_pct": 80, "color_temp_kelvin": 2800}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(st_req, timeout=2.0) as r:
+    st1 = json.loads(r.read().decode("utf-8"))
+print("QEMU POST /api/state (steady):", json.dumps(st1))
+assert st1["on"] is True
+assert st1["brightness_pct"] == 80
+assert st1["color_temp_kelvin"] == 2800
+assert 0 < st1["warm_pwm_permille"] + st1["cool_pwm_permille"] <= 1050
+
+fx_req = urllib.request.Request(
+    "http://127.0.0.1:13380/api/state",
+    data=json.dumps({"waveform": "double_pulse", "color_temp_kelvin": 6000, "brightness_pct": 95, "period_ms": 400, "cycles": 1}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(fx_req, timeout=2.0) as r:
+    fx1 = json.loads(r.read().decode("utf-8"))
+print("QEMU POST /api/state (waveform):", json.dumps(fx1))
+assert fx1["waveform"] == "double_pulse"
+time.sleep(0.6)
+with urllib.request.urlopen("http://127.0.0.1:13380/api/state", timeout=2.0) as r:
+    fx_restored = json.loads(r.read().decode("utf-8"))
+print("QEMU GET /api/state (after 1-cycle alert):", json.dumps(fx_restored))
+assert fx_restored["waveform"] == "none"
+assert fx_restored["color_temp_kelvin"] == 2800
+print("QEMU E2E PASSED: /api/info + /api/state + FX + 4 MiB SHA-256 flash dump + /api/confirm verified on Xtensa ESP32!")
 PY
   '

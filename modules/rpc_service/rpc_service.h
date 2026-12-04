@@ -1,8 +1,8 @@
 // Copyright 2026 The open-dlight Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Pigweed pw_rpc service implementation bridging dlight.v1 RPCs to the
-// LightingEngine and Megawin 0x55AA co-processor link.
+// Pigweed RPC & standalone 0x55AA UART coordinator bridging host/agent commands,
+// physical touch inputs, and Megawin MG84FL54BD USB HID frames.
 
 #pragma once
 
@@ -29,10 +29,12 @@ class BootPartitionControl {
   virtual bool MarkCurrentSlotValid() noexcept = 0;
 };
 
-// Self-reverting deadman timer for screwdriver-free Dual-OTA (`ota_1`) updates:
-// Even if the factory 2021 bootloader was compiled without automatic app
-// rollback, `OtaRollbackGuard` reverts `otadata` back to stock `ota_0` and
-// restarts if no host RPC confirms health within `deadline_ms` (default 60s).
+class SystemControl {
+ public:
+  virtual ~SystemControl() = default;
+  virtual void RebootDevice() noexcept = 0;
+};
+
 class OtaRollbackGuard {
  public:
   OtaRollbackGuard(BootPartitionControl* control,
@@ -57,28 +59,54 @@ class OtaRollbackGuard {
 
 class DLightCoordinator {
  public:
-  explicit DLightCoordinator(MegawinTxSink* tx_sink) noexcept
-      : tx_sink_(tx_sink) {}
+  explicit DLightCoordinator(MegawinTxSink* tx_sink,
+                             SystemControl* sys_control = nullptr) noexcept
+      : tx_sink_(tx_sink), sys_control_(sys_control) {}
 
   [[nodiscard]] const lighting::ComputedState& state() const noexcept {
     return engine_.state();
   }
 
-  // Applies an RPC patch and forwards the atomic [power, slider, brightness]
-  // 0x0710 frame to the Megawin co-processor so touch-bar LEDs/state stay in
-  // lockstep without unintended power-on side effects.
   const lighting::ComputedState& SetStateFromHost(
       const lighting::StatePatch& patch) noexcept;
 
-  // Feeds raw bytes from the internal Megawin UART/SPI bus; returns true when
-  // a valid 0x0712 touch telemetry packet updated the coordinator state.
+  const lighting::ComputedState& StartWaveformFromHost(
+      lighting::WaveformKind kind,
+      uint16_t target_kelvin,
+      uint8_t peak_brightness_pct,
+      uint32_t period_ms,
+      uint16_t cycles) noexcept;
+
+  const lighting::ComputedState& Tick(uint32_t dt_ms) noexcept;
+
+  // Updates state from on-board capacitive touch (WTC401 / TK18) and pushes a
+  // spontaneous 0x0712 touch telemetry frame over UART1 -> USB HID.
+  const lighting::ComputedState& NotifyLocalTouchState(
+      bool on,
+      uint8_t slider_0_100,
+      uint8_t brightness_pct) noexcept;
+
+  // Feeds raw bytes from the Megawin UART1 link (GPIO 5 RX -> GPIO 18 TX);
+  // handles standalone 0x0700 Ping, 0x0701 GetInfo, 0x0710 SetState, 0x0711
+  // GetState, 0x0712 EventState, 0x0714 GetPwmLut, 0x0741 JSON queries, and
+  // 0x0752 Reboot.
   bool OnMegawinRxBytes(std::span<const uint8_t> rx_bytes) noexcept;
 
+  void SetMacHex12(const char* mac_hex12) noexcept;
+
  private:
+  void EmitFrame(uint16_t opcode,
+                 std::span<const uint8_t> payload,
+                 uint8_t seq) noexcept;
+  void HandleFrame(const megawin::FrameView& frame,
+                   bool& state_updated) noexcept;
+
   MegawinTxSink* tx_sink_;
+  SystemControl* sys_control_;
   lighting::LightingEngine engine_{};
   megawin::StreamDecoder decoder_{};
   uint8_t next_seq_ = 1;
+  char mac_hex12_[13] = "000000000000";
 };
 
 }  // namespace open_dlight::rpc
