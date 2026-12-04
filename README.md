@@ -74,11 +74,16 @@ uv run open-dlight wifi-provision --ssid "YourWiFi"
 uv run open-dlight reboot --wait-ip 10
 
 # Wirelessly over Wi-Fi (24V desk power on standalone open_dlight HTTP :3380):
-uv run open-dlight fx --host <lamp-ip> thinking_warm_breathe
-uv run open-dlight roll --host <lamp-ip> --start-kelvin 2600 --end-kelvin 6000 --duration-s 12
-uv run open-dlight wait-touch --host <lamp-ip> --timeout 60 --json
-uv run open-dlight presence --host <lamp-ip> --enable --phone-ip <android-lan-ip> --auto-off-s 900
-uv run open-dlight calendar-watch --host <lamp-ip> --ics-url https://example.com/calendar.ics --json
+# Open http://dlight.local:3380/ in any phone/desktop browser on your Wi-Fi, or:
+uv run open-dlight fx --host dlight.local thinking_warm_breathe
+uv run open-dlight roll --host dlight.local --start-kelvin 2600 --end-kelvin 6000 --duration-s 12
+uv run open-dlight wait-touch --host dlight.local --timeout 60 --json
+uv run open-dlight presence --host dlight.local --enable --phone-ip <android-lan-ip> --auto-off-s 900
+uv run open-dlight calendar-watch --host dlight.local --ics-url https://example.com/calendar.ics --json
+
+# Optional: Expose a private HTTPS mobile Web Remote over Tailscale Serve (blocks /api/ota & /api/flash.bin):
+uv run open-dlight web-proxy --listen-port 13380 --target-host dlight.local &
+tailscale serve --bg 13380
 ```
 
 ### 2. Connect AI Agents via Model Context Protocol (`MCP`)

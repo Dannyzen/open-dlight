@@ -45,6 +45,7 @@ from .mcp_server import (
 )
 from .tcp_lan import DLightLanClient
 from .usb_hid import DLightUsbClient, HIDBackend
+from .web_proxy import LampReverseProxyConfig, create_lamp_proxy_server
 
 
 def _bar(value: int, width: int = 16) -> str:
@@ -321,6 +322,16 @@ def build_parser() -> argparse.ArgumentParser:
     p_cal.add_argument("--now-iso", default=None)
     p_cal.add_argument("--json", action="store_true")
 
+    p_wproxy = sub.add_parser(
+        "web-proxy",
+        help="Run a localhost HTTP reverse proxy to the ESP32 Web UI (for Tailscale Serve HTTPS).",
+    )
+    p_wproxy.add_argument("--listen-host", default="127.0.0.1")
+    p_wproxy.add_argument("--listen-port", type=int, default=13380)
+    p_wproxy.add_argument("--target-host", default="dlight.local")
+    p_wproxy.add_argument("--target-port", type=int, default=3380)
+    p_wproxy.add_argument("--max-requests", type=int, default=None)
+
     return parser
 
 
@@ -399,6 +410,25 @@ def main(
                 consent_acknowledged=bool(args.i_accept_ota_risk),
             )
         print(json.dumps(res_ota, indent=2))
+        return 0
+
+    if cmd_name == "web-proxy":
+        proxy_cfg = LampReverseProxyConfig(
+            listen_host=str(args.listen_host),
+            listen_port=int(args.listen_port),
+            target_host=str(args.target_host),
+            target_port=int(args.target_port),
+        )
+        proxy_srv = create_lamp_proxy_server(proxy_cfg)
+        try:
+            max_req: int | None = args.max_requests
+            if max_req is None:
+                proxy_srv.serve_forever()
+            else:
+                for _ in range(max_req):
+                    proxy_srv.handle_request()
+        finally:
+            proxy_srv.server_close()
         return 0
 
     def _resolve_hid() -> HIDBackend:

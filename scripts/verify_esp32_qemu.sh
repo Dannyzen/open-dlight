@@ -63,6 +63,14 @@ assert info["project"] == "open_dlight"
 assert info["flash_size_bytes"] == 4194304
 assert info["pending_verify"] is True
 
+with urllib.request.urlopen("http://127.0.0.1:13380/", timeout=2.0) as r:
+    root_html = r.read().decode("utf-8")
+    root_ct = r.headers.get("Content-Type", "")
+assert "text/html" in root_ct
+assert "open-dlight Remote" in root_html
+assert "api/state" in root_html
+print(f"QEMU GET / Web Remote UI verified ({len(root_html)} bytes HTML)")
+
 with urllib.request.urlopen("http://127.0.0.1:13380/api/flash.bin", timeout=45.0) as r:
     dumped = r.read()
 assert len(dumped) == 4194304, f"Expected 4194304B, got {len(dumped)}"

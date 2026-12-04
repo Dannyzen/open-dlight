@@ -240,12 +240,28 @@ TEST(RpcServiceTest, GoogleHomeLocalSdkUdpTcpAndMdnsBridge) {
       static_cast<uint32_t>(tcp_out[3]);
   EXPECT_EQ(declared_len + 4U, static_cast<uint32_t>(exec_n));
 
-  // 3. RFC 6762 mDNS response & query matching
+  // 3. RFC 6762 mDNS response & case-insensitive query matching (glamp_* + dlight.local)
   std::array<uint8_t, 512> mdns_pkt{};
   const size_t mdns_n = BuildGed7MdnsResponse(id, mdns_pkt);
   EXPECT_TRUE(mdns_n > 100U);
   EXPECT_TRUE(IsGed7MdnsQuery(
       std::span<const uint8_t>(mdns_pkt.data(), mdns_n), id));
+  constexpr const char kLowerHostQuery[] =
+      "\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+      "\x0e" "glamp_fakedid1" "\x05" "local" "\x00";
+  EXPECT_TRUE(IsGed7MdnsQuery(
+      std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t*>(kLowerHostQuery),
+          sizeof(kLowerHostQuery) - 1U),
+      id));
+  constexpr const char kDlightAliasQuery[] =
+      "\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
+      "\x06" "dlight" "\x05" "local" "\x00";
+  EXPECT_TRUE(IsGed7MdnsQuery(
+      std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t*>(kDlightAliasQuery),
+          sizeof(kDlightAliasQuery) - 1U),
+      id));
 }
 
 TEST(RpcServiceTest, TouchGestureTrackerAndPresenceAutoWakeStateMachine) {

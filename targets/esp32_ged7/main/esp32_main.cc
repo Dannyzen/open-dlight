@@ -18,6 +18,7 @@
 #include <cstdint>
 
 #include "modules/rpc_service/rpc_service.h"
+#include "web_ui_html.h"
 
 #ifdef ESP_PLATFORM
 #include <algorithm>
@@ -1118,7 +1119,7 @@ esp_err_t HandleGetInfo(httpd_req_t* req) {
   const int len = std::snprintf(
       json,
       sizeof(json),
-      "{\"project\":\"open_dlight\",\"version\":\"0.4.0\",\"hw_rev\":\"%s\","
+      "{\"project\":\"open_dlight\",\"version\":\"0.5.0\",\"hw_rev\":\"%s\","
       "\"mac_address\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
       "\"google_home_bridge\":%s,"
       "\"running_partition\":\"%s\",\"next_partition\":\"%s\","
@@ -1543,6 +1544,16 @@ esp_err_t HandlePostRollback(httpd_req_t* req) {
   return ESP_OK;
 }
 
+esp_err_t HandleGetWebUi(httpd_req_t* req) {
+  TouchOtaActivity();
+  httpd_resp_set_type(req, "text/html; charset=utf-8");
+  httpd_resp_set_hdr(req, "Cache-Control", "no-cache");
+  return httpd_resp_send(
+      req,
+      open_dlight::web_ui::kWebRemoteHtml,
+      static_cast<ssize_t>(sizeof(open_dlight::web_ui::kWebRemoteHtml) - 1U));
+}
+
 void StartControlHttpServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = kHttpControlPort;
@@ -1554,6 +1565,7 @@ void StartControlHttpServer() {
     return;
   }
   const httpd_uri_t uris[] = {
+      {"/", HTTP_GET, HandleGetWebUi, nullptr},
       {"/api/info", HTTP_GET, HandleGetInfo, nullptr},
       {"/api/state", HTTP_GET, HandleGetState, nullptr},
       {"/api/state", HTTP_POST, HandlePostState, nullptr},

@@ -11,6 +11,33 @@
 namespace open_dlight::rpc {
 namespace {
 
+char LowerAscii(uint8_t c) noexcept {
+  return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + 32U)
+                                : static_cast<char>(c);
+}
+
+bool SpanContainsCaseInsensitive(std::span<const uint8_t> hay,
+                                 const char* needle) noexcept {
+  const size_t nlen = std::strlen(needle);
+  if (nlen == 0U || hay.size() < nlen) {
+    return false;
+  }
+  for (size_t i = 0; i + nlen <= hay.size(); ++i) {
+    bool match = true;
+    for (size_t j = 0; j < nlen; ++j) {
+      if (LowerAscii(hay[i + j]) !=
+          LowerAscii(static_cast<uint8_t>(needle[j]))) {
+        match = false;
+        break;
+      }
+    }
+    if (match) {
+      return true;
+    }
+  }
+  return false;
+}
+
 bool SpanContains(std::span<const uint8_t> hay, const char* needle) noexcept {
   const size_t nlen = std::strlen(needle);
   if (nlen == 0U || hay.size() < nlen) {
@@ -580,11 +607,11 @@ size_t BuildGed7MdnsResponse(const GoogleHomeIdentity& id,
   (void)std::snprintf(inst, sizeof(inst), "GLAMP_%s", id.device_id);
 
   size_t p = 0U;
-  // DNS Header: ID=0, Flags=0x8400 (QR=1, AA=1), QD=0, AN=4, NS=0, AR=0
+  // DNS Header: ID=0, Flags=0x8400 (QR=1, AA=1), QD=0, AN=5, NS=0, AR=0
   WriteBe16(out_pkt, p, 0x0000U);
   WriteBe16(out_pkt, p, 0x8400U);
   WriteBe16(out_pkt, p, 0x0000U);
-  WriteBe16(out_pkt, p, 0x0004U);
+  WriteBe16(out_pkt, p, 0x0005U);
   WriteBe16(out_pkt, p, 0x0000U);
   WriteBe16(out_pkt, p, 0x0000U);
 
@@ -652,6 +679,16 @@ size_t BuildGed7MdnsResponse(const GoogleHomeIdentity& id,
   std::memcpy(out_pkt.data() + p, id.ipv4, 4U);
   p += 4U;
 
+  // 5) A: dlight.local. -> ipv4[0..3] (friendly browser alias)
+  if (!WriteDnsLabels(out_pkt, p, {"dlight", "local"})) return 0U;
+  WriteBe16(out_pkt, p, 1U);       // TYPE A
+  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
+  WriteBe32(out_pkt, p, 120U);
+  WriteBe16(out_pkt, p, 4U);
+  if (p + 4U > out_pkt.size()) return 0U;
+  std::memcpy(out_pkt.data() + p, id.ipv4, 4U);
+  p += 4U;
+
   return p;
 }
 
@@ -660,13 +697,15 @@ bool IsGed7MdnsQuery(std::span<const uint8_t> pkt,
   if (pkt.size() < 12U) {
     return false;
   }
-  if (SpanContains(pkt, "_ged7") || SpanContains(pkt, "_services")) {
+  if (SpanContainsCaseInsensitive(pkt, "_ged7") ||
+      SpanContainsCaseInsensitive(pkt, "_services") ||
+      SpanContainsCaseInsensitive(pkt, "\x06" "dlight" "\x05" "local")) {
     return true;
   }
   if (id.device_id[0] != '\0') {
     char inst[36]{};
     (void)std::snprintf(inst, sizeof(inst), "GLAMP_%s", id.device_id);
-    if (SpanContains(pkt, inst)) {
+    if (SpanContainsCaseInsensitive(pkt, inst)) {
       return true;
     }
   }
