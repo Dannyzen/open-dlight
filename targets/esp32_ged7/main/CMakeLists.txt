@@ -15,10 +15,12 @@ idf_component_register(
         driver
         esp_eth
         esp_event
+        esp_http_client
         esp_http_server
         esp_netif
         esp_timer
         esp_wifi
+        lwip
         nvs_flash
         spi_flash
 )

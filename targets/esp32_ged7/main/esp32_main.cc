@@ -1,21 +1,19 @@
 // Copyright 2026 The open-dlight Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Standalone Pigweed Firmware for Google dLight (`Model GED7` / `GLAMP001`).
+// Standalone Pigweed Firmware v0.3.0 for Google dLight (`Model GED7` / `GLAMP001`).
 // - Dual-OTA (`ota_0` / `ota_1`) safe: preserves stock `nvs` & `factory_nvs`
-//   100% read-only (`WIFI_STORAGE_RAM`) and runs `OtaRollbackGuard` (60s
-//   self-reverting deadman timer until confirmed, plus physical 3s GPIO 13
-//   pinhole rollback escape hatch).
-// - Drives GED7 hardware peripherals directly on physical ESP32:
-//   * 20 kHz 10-bit High-Speed LEDC PWM (`GPIO 32` 6000K Cool, `GPIO 33` 2600K
-//     Warm, `GPIO 15` active-low driver gate, 14W `<=1050` permille thermal cap)
-//   * Bidirectional `0x55AA` Megawin MG84FL54BD USB HID bridge on `UART_NUM_1`
-//     (`115200` 8N1, `TX = GPIO 18`, `RX = GPIO 5`)
-//   * Dual Wincom `WTC401` SPI capacitive touch sliders + power key (`SPI2_HOST`
-//     Mode 3 @ 1 MHz, `MOSI=27, MISO=14, SCLK=12, CS0=26, CS1=25, INT=34/35`)
-// - Serves agentic HTTP JSON control & backup endpoints on `:3380`:
-//   * `GET /api/info`, `GET /api/state`, `POST /api/state` (steady + waveforms!)
-//   * `GET /api/flash.bin`, `POST /api/confirm`, `POST /api/rollback`
+//   100% read-only (`WIFI_STORAGE_RAM`), plus physical 3s `GPIO 13` pinhole
+//   rollback and `POST /api/rollback`.
+// - Cable-free Wireless OTA (`POST /api/ota` on `:3380` + `UPDATE` on `:3333`)
+//   with `0xE9` image validation and fail-closed `ota_0` overwrite protection.
+// - Automatic Google Home Local Home SDK Reconnection:
+//   * Loads `GL_MAC` & `GL_DID` read-only from `factory_nvs` (`google_cfg`)
+//     and applies `esp_base_mac_addr_set(GL_MAC)` so DHCP assigns the exact
+//     factory MAC/IP registered in Google Home.
+//   * Serves RFC 6762 mDNS (`GLAMP_<DID>._ged7._tcp.local.`), UDP `:9478 -> :9487`
+//     Nest speaker discovery, and `TCP :3333` (`QUERY_DEVICE_INFO`,
+//     `QUERY_DEVICE_STATES`, `EXECUTE`, `UPDATE`) alongside Pigweed `:3380`!
 
 #include <cstdint>
 
@@ -31,8 +29,10 @@
 #include "driver/ledc.h"
 #include "driver/spi_master.h"
 #include "driver/uart.h"
+#include "esp_app_format.h"
 #include "esp_event.h"
 #include "esp_flash.h"
+#include "esp_http_client.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
 #include "esp_mac.h"
@@ -47,6 +47,8 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "lwip/inet.h"
+#include "lwip/sockets.h"
 #include "nvs.h"
 #include "nvs_flash.h"
 #endif
@@ -55,11 +57,13 @@ namespace open_dlight::esp32_ged7 {
 
 inline constexpr uint32_t kOtaDeadmanTimeoutMs = 60000U;
 inline constexpr uint16_t kHttpControlPort = 3380U;
+inline constexpr uint16_t kGoogleHomeTcpPort = 3333U;
+inline constexpr uint16_t kGoogleHomeUdpProbePort = 9478U;
+inline constexpr uint16_t kGoogleHomeUdpReplyPort = 9487U;
+inline constexpr uint16_t kMdnsUdpPort = 5353U;
 inline constexpr uint32_t kExpectedFlashBytes = 4U * 1024U * 1024U;
 inline constexpr uint32_t kFxTickPeriodMs = 20U;  // 50 Hz hardware PWM / FX tick
 
-// Hardware pinout verified directly from stock `Google_Lamp` (`v3.0.4`, `app_hal.c` /
-// `hsw_touch_wtc401.c` / `hsw_touch_tk18`) via `ota_1` 4 MiB SPI flash readback.
 struct Ged7BoardPins {
   int megawin_uart_num = 1;
   int megawin_uart_baud = 115200;
@@ -98,6 +102,8 @@ constexpr Ged7BoardPins kPins{};
 StaticSemaphore_t g_coord_mutex_buf{};
 SemaphoreHandle_t g_coord_mutex = nullptr;
 const char* g_hw_rev_str = "qemu";
+rpc::GoogleHomeIdentity g_gh_identity{};
+volatile bool g_mdns_announce_needed = false;
 
 class EspMegawinUartSink final : public rpc::MegawinTxSink {
  public:
@@ -152,11 +158,75 @@ EspSystemControl g_sys_ctrl;
 rpc::DLightCoordinator g_coordinator(&g_uart_sink, &g_sys_ctrl);
 EspIdfBootPartitionControl g_boot_ctrl;
 rpc::OtaRollbackGuard g_rollback_guard(&g_boot_ctrl,
-                                       /*pending_verify=*/true,
+                                       /*pending_verify=*/false,
                                        kOtaDeadmanTimeoutMs);
 volatile int64_t g_last_activity_us = 0;
 
 void TouchOtaActivity() { g_last_activity_us = esp_timer_get_time(); }
+
+int HexNibble(char c) noexcept {
+  if (c >= '0' && c <= '9') return c - '0';
+  if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+  if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+  return -1;
+}
+
+bool ParseHexMac12(const char* hex12, uint8_t out_mac[6]) noexcept {
+  for (int i = 0; i < 6; ++i) {
+    const int hi = HexNibble(hex12[i * 2]);
+    const int lo = HexNibble(hex12[i * 2 + 1]);
+    if (hi < 0 || lo < 0) return false;
+    out_mac[i] = static_cast<uint8_t>((hi << 4) | lo);
+  }
+  return true;
+}
+
+bool ReadNvsBlobOrStr(nvs_handle_t h,
+                      const char* key,
+                      char* out,
+                      size_t cap) noexcept {
+  if (cap == 0U) return false;
+  out[0] = '\0';
+  size_t len = cap - 1U;
+  if (nvs_get_blob(h, key, out, &len) == ESP_OK && len > 0U) {
+    out[std::min(len, cap - 1U)] = '\0';
+    return true;
+  }
+  len = cap;
+  if (nvs_get_str(h, key, out, &len) == ESP_OK && len > 0U) {
+    out[cap - 1U] = '\0';
+    return true;
+  }
+  return false;
+}
+
+void LoadFactoryGoogleIdentityAndApplyMac() {
+  (void)nvs_flash_init();
+  if (nvs_flash_init_partition("factory_nvs") == ESP_OK) {
+    nvs_handle_t h = 0;
+    if (nvs_open_from_partition(
+            "factory_nvs", "google_cfg", NVS_READONLY, &h) == ESP_OK) {
+      char mac_str[20]{};
+      if (ReadNvsBlobOrStr(h, "GL_MAC", mac_str, sizeof(mac_str))) {
+        uint8_t custom_mac[6]{};
+        if (std::strlen(mac_str) >= 12U && ParseHexMac12(mac_str, custom_mac)) {
+          (void)esp_base_mac_addr_set(custom_mac);
+          std::memcpy(g_gh_identity.mac_hex12, mac_str, 12U);
+          g_gh_identity.mac_hex12[12] = '\0';
+        }
+      }
+      (void)ReadNvsBlobOrStr(
+          h, "GL_DID", g_gh_identity.device_id, sizeof(g_gh_identity.device_id));
+      nvs_close(h);
+    }
+  }
+#ifdef CONFIG_ETH_USE_OPENETH
+  if (g_gh_identity.device_id[0] == '\0') {
+    std::snprintf(
+        g_gh_identity.device_id, sizeof(g_gh_identity.device_id), "QEMUDID1");
+  }
+#endif
+}
 
 const char* WaveformName(lighting::WaveformKind kind) noexcept {
   switch (kind) {
@@ -258,7 +328,6 @@ void InitGed7LedcAndGpios() {
                          (1ULL << kPins.status_led_inv_gpio);
   out_cfg.mode = GPIO_MODE_OUTPUT;
   (void)gpio_config(&out_cfg);
-  // Keep 14W LED driver gate disabled (active-low -> 1) until duty > 0.
   (void)gpio_set_level(static_cast<gpio_num_t>(kPins.led_driver_gate_gpio), 1);
   (void)gpio_set_level(static_cast<gpio_num_t>(kPins.status_led_gpio), 0);
   (void)gpio_set_level(static_cast<gpio_num_t>(kPins.status_led_inv_gpio), 1);
@@ -279,6 +348,10 @@ void InitGed7LedcAndGpios() {
       (gpio_get_level(static_cast<gpio_num_t>(kPins.hw_rev_bit1_gpio)) << 1) |
       gpio_get_level(static_cast<gpio_num_t>(kPins.hw_rev_bit0_gpio));
   g_hw_rev_str = (rev_code == 3) ? "1.3" : "1.2";
+  std::snprintf(g_gh_identity.hw_version,
+                sizeof(g_gh_identity.hw_version),
+                "%s",
+                g_hw_rev_str);
 
   ledc_timer_config_t tcfg{};
   tcfg.speed_mode = LEDC_HIGH_SPEED_MODE;
@@ -393,7 +466,6 @@ void TouchAndPinholeTask(void* /*arg*/) {
         (void)Wtc401TransferByte(wtc_spi, kPins.touch_wtc0_cs_gpio, 0xFFU);
         (void)Wtc401TransferByte(
             wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio, 0xFFU);
-        // Factory sensitivity = 11 (`0x0B` on ch0, `0x2B` on ch1)
         (void)Wtc401TransferByte(wtc_spi, kPins.touch_wtc0_cs_gpio, 0x0BU);
         (void)Wtc401TransferByte(
             wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio, 0x2BU);
@@ -406,7 +478,6 @@ void TouchAndPinholeTask(void* /*arg*/) {
   while (true) {
     vTaskDelay(pdMS_TO_TICKS(25));
 
-    // Hardware safety escape hatch: 3s hold on GPIO 13 pinhole rolls back to ota_0!
     if (gpio_get_level(static_cast<gpio_num_t>(kPins.pinhole_reset_btn_gpio)) == 0) {
       pinhole_held_ms += 25U;
       if (pinhole_held_ms >= 3000U) {
@@ -493,6 +564,21 @@ void DeadmanRollbackTask(void* /*arg*/) {
   }
 }
 
+void IpGotEventHandler(void* /*arg*/,
+                       esp_event_base_t /*event_base*/,
+                       int32_t /*event_id*/,
+                       void* event_data) {
+  const auto* ev = static_cast<const ip_event_got_ip_t*>(event_data);
+  if (ev != nullptr) {
+    const uint32_t addr = ev->ip_info.ip.addr;
+    g_gh_identity.ipv4[0] = static_cast<uint8_t>(addr & 0xFFU);
+    g_gh_identity.ipv4[1] = static_cast<uint8_t>((addr >> 8U) & 0xFFU);
+    g_gh_identity.ipv4[2] = static_cast<uint8_t>((addr >> 16U) & 0xFFU);
+    g_gh_identity.ipv4[3] = static_cast<uint8_t>((addr >> 24U) & 0xFFU);
+    g_mdns_announce_needed = true;
+  }
+}
+
 #ifndef CONFIG_ETH_USE_OPENETH
 void WifiEventHandler(void* /*arg*/,
                       esp_event_base_t event_base,
@@ -505,6 +591,282 @@ void WifiEventHandler(void* /*arg*/,
   }
 }
 #endif
+
+void PullHttpOtaTask(void* arg) {
+  char url[256]{};
+  if (arg != nullptr) {
+    std::snprintf(url, sizeof(url), "%s", static_cast<const char*>(arg));
+    std::free(arg);
+  }
+  if (url[0] == '\0') {
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  if (next == nullptr) {
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  esp_http_client_config_t hcfg{};
+  hcfg.url = url;
+  hcfg.timeout_ms = 10000;
+  esp_http_client_handle_t client = esp_http_client_init(&hcfg);
+  if (client != nullptr && esp_http_client_open(client, 0) == ESP_OK) {
+    (void)esp_http_client_fetch_headers(client);
+    if (esp_http_client_get_status_code(client) == 200) {
+      esp_ota_handle_t ota_h = 0;
+      uint8_t buf[2048]{};
+      bool started = false;
+      bool ok = true;
+      while (true) {
+        TouchOtaActivity();
+        const int r =
+            esp_http_client_read(client, reinterpret_cast<char*>(buf), sizeof(buf));
+        if (r < 0) {
+          ok = false;
+          break;
+        }
+        if (r == 0) {
+          break;
+        }
+        if (!started) {
+          if (buf[0] != ESP_IMAGE_HEADER_MAGIC ||
+              esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &ota_h) != ESP_OK) {
+            ok = false;
+            break;
+          }
+          started = true;
+        }
+        if (esp_ota_write(ota_h, buf, static_cast<size_t>(r)) != ESP_OK) {
+          ok = false;
+          break;
+        }
+      }
+      if (started && ok && esp_ota_end(ota_h) == ESP_OK &&
+          esp_ota_set_boot_partition(next) == ESP_OK) {
+        esp_http_client_cleanup(client);
+        vTaskDelay(pdMS_TO_TICKS(150));
+        esp_restart();
+      } else if (started) {
+        (void)esp_ota_abort(ota_h);
+      }
+    }
+  }
+  if (client != nullptr) {
+    esp_http_client_cleanup(client);
+  }
+  vTaskDelete(nullptr);
+}
+
+void GoogleHomeTcpServerTask(void* /*arg*/) {
+  const int listen_fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+  if (listen_fd < 0) {
+    vTaskDelete(nullptr);
+    return;
+  }
+  int opt = 1;
+  (void)setsockopt(listen_fd, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  sockaddr_in addr{};
+  addr.sin_family = AF_INET;
+  addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  addr.sin_port = htons(kGoogleHomeTcpPort);
+  if (bind(listen_fd, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0 ||
+      listen(listen_fd, 4) != 0) {
+    close(listen_fd);
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  static uint8_t s_rx[1536]{};
+  static uint8_t s_tx[512]{};
+  while (true) {
+    sockaddr_in cli_addr{};
+    socklen_t cli_len = sizeof(cli_addr);
+    const int fd =
+        accept(listen_fd, reinterpret_cast<sockaddr*>(&cli_addr), &cli_len);
+    if (fd < 0) {
+      vTaskDelay(pdMS_TO_TICKS(50));
+      continue;
+    }
+    timeval tv{};
+    tv.tv_sec = 3;
+    (void)setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+    const int n = recv(fd, s_rx, sizeof(s_rx) - 1U, 0);
+    if (n > 0) {
+      s_rx[n] = '\0';
+      TouchOtaActivity();
+      size_t resp_n = 0U;
+      if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+        bool changed = false;
+        resp_n = rpc::HandleGoogleHomeTcpRequest(
+            std::span<const uint8_t>(s_rx, static_cast<size_t>(n)),
+            g_gh_identity,
+            g_coordinator,
+            s_tx,
+            changed);
+        if (changed) {
+          ApplyHardwareLedc(g_coordinator.state());
+        }
+        (void)xSemaphoreGive(g_coord_mutex);
+      }
+      if (resp_n > 0U) {
+        (void)send(fd, s_tx, resp_n, 0);
+        const char* req_str = reinterpret_cast<const char*>(s_rx);
+        if (std::strstr(req_str, "\"UPDATE\"") != nullptr) {
+          const char* upos = std::strstr(req_str, "\"url\"");
+          if (upos != nullptr) {
+            const char* q1 = std::strchr(upos + 5, '"');
+            const char* q2 = q1 != nullptr ? std::strchr(q1 + 1, '"') : nullptr;
+            if (q1 != nullptr && q2 != nullptr && q2 > q1 + 1 &&
+                static_cast<size_t>(q2 - q1) < 250U) {
+              auto* heap_url = static_cast<char*>(std::calloc(256, 1));
+              if (heap_url != nullptr) {
+                std::memcpy(heap_url, q1 + 1, static_cast<size_t>(q2 - q1 - 1));
+                xTaskCreate(
+                    &PullHttpOtaTask, "gh_pull_ota", 6144, heap_url, 5, nullptr);
+              }
+            }
+          }
+        }
+      }
+    }
+    close(fd);
+  }
+}
+
+void GoogleHomeUdpDiscoveryTask(void* /*arg*/) {
+  const int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+  if (sock < 0) {
+    vTaskDelete(nullptr);
+    return;
+  }
+  int opt = 1;
+  (void)setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  sockaddr_in bind_addr{};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  bind_addr.sin_port = htons(kGoogleHomeUdpProbePort);
+  if (bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
+    close(sock);
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  uint8_t rx[128]{};
+  uint8_t tx[192]{};
+  while (true) {
+    sockaddr_in peer{};
+    socklen_t peer_len = sizeof(peer);
+    const int n = recvfrom(
+        sock, rx, sizeof(rx), 0, reinterpret_cast<sockaddr*>(&peer), &peer_len);
+    if (n <= 0) {
+      continue;
+    }
+    const size_t reply_len = rpc::HandleGoogleHomeUdpProbe(
+        std::span<const uint8_t>(rx, static_cast<size_t>(n)), g_gh_identity, tx);
+    if (reply_len > 0U) {
+      peer.sin_port = htons(kGoogleHomeUdpReplyPort);
+      (void)sendto(sock,
+                   tx,
+                   reply_len,
+                   0,
+                   reinterpret_cast<const sockaddr*>(&peer),
+                   sizeof(peer));
+    }
+  }
+}
+
+void GoogleHomeMdnsTask(void* /*arg*/) {
+  const int sock = socket(AF_INET, SOCK_DGRAM, IPPROTO_IP);
+  if (sock < 0) {
+    vTaskDelete(nullptr);
+    return;
+  }
+  int opt = 1;
+  (void)setsockopt(sock, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+  sockaddr_in bind_addr{};
+  bind_addr.sin_family = AF_INET;
+  bind_addr.sin_addr.s_addr = htonl(INADDR_ANY);
+  bind_addr.sin_port = htons(kMdnsUdpPort);
+  if (bind(sock, reinterpret_cast<sockaddr*>(&bind_addr), sizeof(bind_addr)) != 0) {
+    close(sock);
+    vTaskDelete(nullptr);
+    return;
+  }
+
+  ip_mreq mreq{};
+  mreq.imr_multiaddr.s_addr = inet_addr("224.0.0.251");
+  mreq.imr_interface.s_addr = htonl(INADDR_ANY);
+  (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+
+  timeval tv{};
+  tv.tv_sec = 1;
+  (void)setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+
+  sockaddr_in mcast_dest{};
+  mcast_dest.sin_family = AF_INET;
+  mcast_dest.sin_addr.s_addr = inet_addr("224.0.0.251");
+  mcast_dest.sin_port = htons(kMdnsUdpPort);
+
+  static uint8_t s_rx[512]{};
+  static uint8_t s_tx[512]{};
+  uint32_t secs_since_announce = 0U;
+  while (true) {
+    if (g_gh_identity.ipv4[0] != 0U &&
+        (g_mdns_announce_needed || secs_since_announce >= 30U)) {
+      g_mdns_announce_needed = false;
+      secs_since_announce = 0U;
+      // Re-join multicast after Wi-Fi STA IP is assigned
+      (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+      const size_t pkt_len = rpc::BuildGed7MdnsResponse(g_gh_identity, s_tx);
+      if (pkt_len > 0U) {
+        (void)sendto(sock,
+                     s_tx,
+                     pkt_len,
+                     0,
+                     reinterpret_cast<const sockaddr*>(&mcast_dest),
+                     sizeof(mcast_dest));
+      }
+    }
+
+    sockaddr_in peer{};
+    socklen_t peer_len = sizeof(peer);
+    const int n = recvfrom(sock,
+                           s_rx,
+                           sizeof(s_rx),
+                           0,
+                           reinterpret_cast<sockaddr*>(&peer),
+                           &peer_len);
+    if (n > 0 && g_gh_identity.ipv4[0] != 0U &&
+        rpc::IsGed7MdnsQuery(
+            std::span<const uint8_t>(s_rx, static_cast<size_t>(n)),
+            g_gh_identity)) {
+      const size_t pkt_len = rpc::BuildGed7MdnsResponse(g_gh_identity, s_tx);
+      if (pkt_len > 0U) {
+        (void)sendto(sock,
+                     s_tx,
+                     pkt_len,
+                     0,
+                     reinterpret_cast<const sockaddr*>(&mcast_dest),
+                     sizeof(mcast_dest));
+        (void)sendto(sock,
+                     s_tx,
+                     pkt_len,
+                     0,
+                     reinterpret_cast<const sockaddr*>(&peer),
+                     peer_len);
+      }
+    } else if (n < 0) {
+      ++secs_since_announce;
+    }
+  }
+}
 
 int FormatStateJson(char* buf,
                     size_t cap,
@@ -541,12 +903,13 @@ esp_err_t HandleGetInfo(httpd_req_t* req) {
     (void)xSemaphoreGive(g_coord_mutex);
   }
 
-  char json[640]{};
+  char json[704]{};
   const int len = std::snprintf(
       json,
       sizeof(json),
-      "{\"project\":\"open_dlight\",\"version\":\"0.2.0\",\"hw_rev\":\"%s\","
+      "{\"project\":\"open_dlight\",\"version\":\"0.3.0\",\"hw_rev\":\"%s\","
       "\"mac_address\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
+      "\"google_home_bridge\":%s,"
       "\"running_partition\":\"%s\",\"next_partition\":\"%s\","
       "\"flash_size_bytes\":%lu,\"pending_verify\":%s,\"on\":%s,"
       "\"brightness_pct\":%u,\"color_temp_kelvin\":%u,"
@@ -558,6 +921,7 @@ esp_err_t HandleGetInfo(httpd_req_t* req) {
       mac[3],
       mac[4],
       mac[5],
+      g_gh_identity.device_id[0] != '\0' ? "true" : "false",
       running != nullptr ? running->label : "unknown",
       next != nullptr ? next->label : "unknown",
       static_cast<unsigned long>(flash_size),
@@ -653,6 +1017,96 @@ esp_err_t HandlePostState(httpd_req_t* req) {
   return httpd_resp_send(req, json, len);
 }
 
+esp_err_t HandlePostOta(httpd_req_t* req) {
+  TouchOtaActivity();
+  const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
+  if (next == nullptr) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "No passive OTA partition");
+  }
+
+  bool allow_ota0 = false;
+  char query[96]{};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    char val[12]{};
+    if (httpd_query_key_value(query, "allow_overwrite_ota0", val, sizeof(val)) ==
+        ESP_OK) {
+      allow_ota0 = (std::strcmp(val, "1") == 0 || std::strcmp(val, "true") == 0);
+    }
+  }
+  if (std::strcmp(next->label, "ota_0") == 0 && !allow_ota0) {
+    httpd_resp_set_status(req, "409 Conflict");
+    httpd_resp_set_type(req, "application/json");
+    return httpd_resp_sendstr(
+        req,
+        "{\"error\":\"Refusing to overwrite factory ota_0 without "
+        "?allow_overwrite_ota0=1; use wifi-ota --preserve-ota0 or pass "
+        "--allow-overwrite-ota0\"}");
+  }
+
+  const size_t total = req->content_len;
+  if (total < 65536U || total > next->size) {
+    return httpd_resp_send_err(
+        req, HTTPD_400_BAD_REQUEST, "Invalid firmware image size");
+  }
+
+  static uint8_t s_ota_buf[4096]{};
+  esp_ota_handle_t ota_handle = 0;
+  bool begun = false;
+  size_t remaining = total;
+
+  while (remaining > 0U) {
+    TouchOtaActivity();
+    const size_t want =
+        remaining < sizeof(s_ota_buf) ? remaining : sizeof(s_ota_buf);
+    const int r =
+        httpd_req_recv(req, reinterpret_cast<char*>(s_ota_buf), want);
+    if (r <= 0) {
+      if (begun) (void)esp_ota_abort(ota_handle);
+      return httpd_resp_send_err(
+          req, HTTPD_400_BAD_REQUEST, "Truncated OTA upload");
+    }
+    if (!begun) {
+      if (s_ota_buf[0] != ESP_IMAGE_HEADER_MAGIC) {
+        return httpd_resp_send_err(
+            req, HTTPD_400_BAD_REQUEST, "Missing 0xE9 ESP-IDF image magic");
+      }
+      if (esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &ota_handle) !=
+          ESP_OK) {
+        return httpd_resp_send_err(
+            req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
+      }
+      begun = true;
+    }
+    if (esp_ota_write(ota_handle, s_ota_buf, static_cast<size_t>(r)) != ESP_OK) {
+      (void)esp_ota_abort(ota_handle);
+      return httpd_resp_send_err(
+          req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_write failed");
+    }
+    remaining -= static_cast<size_t>(r);
+  }
+
+  if (esp_ota_end(ota_handle) != ESP_OK ||
+      esp_ota_set_boot_partition(next) != ESP_OK) {
+    return httpd_resp_send_err(
+        req, HTTPD_400_BAD_REQUEST, "OTA image digest/set_boot failed");
+  }
+
+  char resp[192]{};
+  const int rlen = std::snprintf(
+      resp,
+      sizeof(resp),
+      "{\"ota_staged\":true,\"target_partition\":\"%s\",\"bytes_written\":%lu,"
+      "\"rebooting\":true}",
+      next->label,
+      static_cast<unsigned long>(total));
+  httpd_resp_set_type(req, "application/json");
+  (void)httpd_resp_send(req, resp, rlen);
+  vTaskDelay(pdMS_TO_TICKS(200));
+  esp_restart();
+  return ESP_OK;
+}
+
 esp_err_t HandleGetFlashBin(httpd_req_t* req) {
   static uint8_t s_chunk[8192]{};
   uint32_t start_offset = 0U;
@@ -713,54 +1167,24 @@ void StartControlHttpServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = kHttpControlPort;
   config.stack_size = 8192;
-  config.max_uri_handlers = 8;
+  config.max_uri_handlers = 10;
   httpd_handle_t server = nullptr;
   if (httpd_start(&server, &config) != ESP_OK) {
     ESP_LOGE(kLogTag, "Failed starting HTTP server on :%u", kHttpControlPort);
     return;
   }
-  const httpd_uri_t info_uri = {
-      .uri = "/api/info",
-      .method = HTTP_GET,
-      .handler = HandleGetInfo,
-      .user_ctx = nullptr,
+  const httpd_uri_t uris[] = {
+      {"/api/info", HTTP_GET, HandleGetInfo, nullptr},
+      {"/api/state", HTTP_GET, HandleGetState, nullptr},
+      {"/api/state", HTTP_POST, HandlePostState, nullptr},
+      {"/api/ota", HTTP_POST, HandlePostOta, nullptr},
+      {"/api/flash.bin", HTTP_GET, HandleGetFlashBin, nullptr},
+      {"/api/confirm", HTTP_POST, HandlePostConfirm, nullptr},
+      {"/api/rollback", HTTP_POST, HandlePostRollback, nullptr},
   };
-  const httpd_uri_t get_state_uri = {
-      .uri = "/api/state",
-      .method = HTTP_GET,
-      .handler = HandleGetState,
-      .user_ctx = nullptr,
-  };
-  const httpd_uri_t post_state_uri = {
-      .uri = "/api/state",
-      .method = HTTP_POST,
-      .handler = HandlePostState,
-      .user_ctx = nullptr,
-  };
-  const httpd_uri_t flash_uri = {
-      .uri = "/api/flash.bin",
-      .method = HTTP_GET,
-      .handler = HandleGetFlashBin,
-      .user_ctx = nullptr,
-  };
-  const httpd_uri_t confirm_uri = {
-      .uri = "/api/confirm",
-      .method = HTTP_POST,
-      .handler = HandlePostConfirm,
-      .user_ctx = nullptr,
-  };
-  const httpd_uri_t rollback_uri = {
-      .uri = "/api/rollback",
-      .method = HTTP_POST,
-      .handler = HandlePostRollback,
-      .user_ctx = nullptr,
-  };
-  (void)httpd_register_uri_handler(server, &info_uri);
-  (void)httpd_register_uri_handler(server, &get_state_uri);
-  (void)httpd_register_uri_handler(server, &post_state_uri);
-  (void)httpd_register_uri_handler(server, &flash_uri);
-  (void)httpd_register_uri_handler(server, &confirm_uri);
-  (void)httpd_register_uri_handler(server, &rollback_uri);
+  for (const auto& u : uris) {
+    (void)httpd_register_uri_handler(server, &u);
+  }
 }
 
 #ifndef CONFIG_ETH_USE_OPENETH
@@ -823,15 +1247,22 @@ void TryLoadCustomNvsWifiCredentials(wifi_config_t* sta_cfg) {
 }
 
 void InitReuseNvsWifiStation() {
-  (void)nvs_flash_init();
   (void)esp_netif_init();
   (void)esp_event_loop_create_default();
-  (void)esp_netif_create_default_wifi_sta();
+  esp_netif_t* netif = esp_netif_create_default_wifi_sta();
+  if (netif != nullptr && g_gh_identity.device_id[0] != '\0') {
+    char host_buf[36]{};
+    (void)std::snprintf(
+        host_buf, sizeof(host_buf), "GLAMP_%s", g_gh_identity.device_id);
+    (void)esp_netif_set_hostname(netif, host_buf);
+  }
 
   wifi_init_config_t cfg = WIFI_INIT_CONFIG_DEFAULT();
   (void)esp_wifi_init(&cfg);
   (void)esp_event_handler_instance_register(
       WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiEventHandler, nullptr, nullptr);
+  (void)esp_event_handler_instance_register(
+      IP_EVENT, IP_EVENT_STA_GOT_IP, &IpGotEventHandler, nullptr, nullptr);
   (void)esp_wifi_set_mode(WIFI_MODE_STA);
 
   wifi_config_t sta_cfg{};
@@ -847,9 +1278,10 @@ void InitReuseNvsWifiStation() {
 }
 #else
 void InitQemuOpenEthNetwork() {
-  (void)nvs_flash_init();
   (void)esp_netif_init();
   (void)esp_event_loop_create_default();
+  (void)esp_event_handler_instance_register(
+      IP_EVENT, IP_EVENT_ETH_GOT_IP, &IpGotEventHandler, nullptr, nullptr);
 
   esp_netif_config_t netif_cfg = ESP_NETIF_DEFAULT_ETH();
   esp_netif_t* eth_netif = esp_netif_new(&netif_cfg);
@@ -878,6 +1310,9 @@ extern "C" void app_main(void) {
   using namespace open_dlight::esp32_ged7;
   g_coord_mutex = xSemaphoreCreateMutexStatic(&g_coord_mutex_buf);
 
+  // Must run BEFORE esp_wifi_init() so GL_MAC overrides the STA MAC!
+  LoadFactoryGoogleIdentityAndApplyMac();
+
   uint8_t mac[6]{};
   (void)esp_read_mac(mac, ESP_MAC_WIFI_STA);
   char mac_hex12[13]{};
@@ -891,6 +1326,24 @@ extern "C" void app_main(void) {
                       mac[4],
                       mac[5]);
   g_coordinator.SetMacHex12(mac_hex12);
+  if (g_gh_identity.mac_hex12[0] == '0' && g_gh_identity.mac_hex12[1] == '0') {
+    std::memcpy(g_gh_identity.mac_hex12, mac_hex12, 13U);
+  }
+
+  // Only arm the 60s deadman rollback timer when bootloader marked image
+  // PENDING_VERIFY (or in QEMU integration test mode), so cold 24V power-cycles
+  // stay permanently on ota_1 while 3s GPIO 13 pinhole + /api/rollback remain ready!
+  esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+  const esp_partition_t* running = esp_ota_get_running_partition();
+  bool arm_deadman =
+      (running != nullptr &&
+       esp_ota_get_state_partition(running, &ota_state) == ESP_OK &&
+       ota_state == ESP_OTA_IMG_PENDING_VERIFY);
+#ifdef CONFIG_ETH_USE_OPENETH
+  arm_deadman = true;
+#endif
+  g_rollback_guard =
+      open_dlight::rpc::OtaRollbackGuard(&g_boot_ctrl, arm_deadman, kOtaDeadmanTimeoutMs);
 
   xTaskCreate(&DeadmanRollbackTask,
               "ota_deadman",
@@ -908,6 +1361,9 @@ extern "C" void app_main(void) {
   InitReuseNvsWifiStation();
 #endif
   xTaskCreate(&PwmAndFxTickTask, "dlight_fx", 4096, nullptr, 9, nullptr);
+  xTaskCreate(&GoogleHomeTcpServerTask, "gh_tcp_3333", 6144, nullptr, 6, nullptr);
+  xTaskCreate(&GoogleHomeUdpDiscoveryTask, "gh_udp_9478", 4096, nullptr, 5, nullptr);
+  xTaskCreate(&GoogleHomeMdnsTask, "gh_mdns_5353", 4096, nullptr, 5, nullptr);
   StartControlHttpServer();
 #endif
 }

@@ -170,6 +170,83 @@ TEST(RpcServiceTest, StandaloneUartResponderHandlesSetGetPingJsonAndReboot) {
   EXPECT_EQ(sys.reboots, 1);
 }
 
+TEST(RpcServiceTest, GoogleHomeLocalSdkUdpTcpAndMdnsBridge) {
+  CaptureSink sink;
+  DLightCoordinator coord(&sink);
+  GoogleHomeIdentity id{};
+  std::snprintf(id.device_id, sizeof(id.device_id), "FAKEDID1");
+  std::snprintf(id.mac_hex12, sizeof(id.mac_hex12), "50D213AABBCC");
+  id.ipv4[0] = 192;
+  id.ipv4[1] = 168;
+  id.ipv4[2] = 4;
+  id.ipv4[3] = 48;
+
+  // 1. UDP :9478 probe must reject garbage and answer valid 40B probe with unframed JSON
+  std::array<uint8_t, 160> udp_out{};
+  constexpr const char* kBadProbe = "hello";
+  EXPECT_EQ(HandleGoogleHomeUdpProbe(
+                std::span<const uint8_t>(
+                    reinterpret_cast<const uint8_t*>(kBadProbe), 5),
+                id,
+                udp_out),
+            static_cast<size_t>(0));
+
+  constexpr const char* kProbe = "476f6f676c654e50455f457269635f5761796e65";
+  const size_t udp_n = HandleGoogleHomeUdpProbe(
+      std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t*>(kProbe), std::strlen(kProbe)),
+      id,
+      udp_out);
+  EXPECT_TRUE(udp_n > 60U);
+  EXPECT_EQ(udp_out[0], static_cast<uint8_t>('{'));
+
+  // 2. TCP :3333 must reject wrong deviceId and execute valid EXECUTE + QUERY_DEVICE_STATES
+  std::array<uint8_t, 384> tcp_out{};
+  bool changed = false;
+  constexpr const char* kWrongAuth =
+      "{\"commandId\":\"c1\",\"deviceId\":\"WRONG\",\"commandType\":\"QUERY_DEVICE_INFO\"}";
+  EXPECT_EQ(HandleGoogleHomeTcpRequest(
+                std::span<const uint8_t>(
+                    reinterpret_cast<const uint8_t*>(kWrongAuth),
+                    std::strlen(kWrongAuth)),
+                id,
+                coord,
+                tcp_out,
+                changed),
+            static_cast<size_t>(0));
+
+  constexpr const char* kExec =
+      "{\"commandId\":\"1700_abc\",\"deviceId\":\"FAKEDID1\",\"commandType\":\"EXECUTE\","
+      "\"commands\":[{\"on\":true},{\"brightness\":72},{\"color\":{\"temperature\":3100}}]}";
+  const size_t exec_n = HandleGoogleHomeTcpRequest(
+      std::span<const uint8_t>(
+          reinterpret_cast<const uint8_t*>(kExec), std::strlen(kExec)),
+      id,
+      coord,
+      tcp_out,
+      changed);
+  EXPECT_TRUE(changed);
+  EXPECT_TRUE(exec_n > 40U);
+  EXPECT_TRUE(coord.state().on);
+  EXPECT_EQ(coord.state().brightness_pct, static_cast<uint8_t>(72));
+  EXPECT_EQ(coord.state().color_temp_kelvin, static_cast<uint16_t>(3100));
+
+  // Verify 4-byte big-endian length header equals body length
+  const uint32_t declared_len =
+      (static_cast<uint32_t>(tcp_out[0]) << 24U) |
+      (static_cast<uint32_t>(tcp_out[1]) << 16U) |
+      (static_cast<uint32_t>(tcp_out[2]) << 8U) |
+      static_cast<uint32_t>(tcp_out[3]);
+  EXPECT_EQ(declared_len + 4U, static_cast<uint32_t>(exec_n));
+
+  // 3. RFC 6762 mDNS response & query matching
+  std::array<uint8_t, 512> mdns_pkt{};
+  const size_t mdns_n = BuildGed7MdnsResponse(id, mdns_pkt);
+  EXPECT_TRUE(mdns_n > 100U);
+  EXPECT_TRUE(IsGed7MdnsQuery(
+      std::span<const uint8_t>(mdns_pkt.data(), mdns_n), id));
+}
+
 }  // namespace
 }  // namespace open_dlight::rpc
 

@@ -35,7 +35,7 @@ docker run --rm \
 
     qemu-system-xtensa -nographic -machine esp32 \
       -drive file=build_qemu/qemu_4mb.bin,if=mtd,format=raw \
-      -nic user,model=open_eth,hostfwd=tcp:127.0.0.1:13380-:3380 \
+      -nic user,model=open_eth,hostfwd=tcp:127.0.0.1:13380-:3380,hostfwd=tcp:127.0.0.1:13333-:3333 \
       > build_qemu/qemu_console.log 2>&1 &
     QEMU_PID=$!
     cleanup() {
@@ -111,6 +111,38 @@ with urllib.request.urlopen("http://127.0.0.1:13380/api/state", timeout=2.0) as 
 print("QEMU GET /api/state (after 1-cycle alert):", json.dumps(fx_restored))
 assert fx_restored["waveform"] == "none"
 assert fx_restored["color_temp_kelvin"] == 2800
-print("QEMU E2E PASSED: /api/info + /api/state + FX + 4 MiB SHA-256 flash dump + /api/confirm verified on Xtensa ESP32!")
+
+# Verify Google Home Local Home SDK TCP :3333 bridge updates Pigweed state!
+import socket, struct
+with socket.create_connection(("127.0.0.1", 13333), timeout=3.0) as s:
+    gh_exec = json.dumps({
+        "commandId": "gh_qemu_1",
+        "deviceId": "QEMUDID1",
+        "commandType": "EXECUTE",
+        "commands": [{"on": True}, {"brightness": 77}, {"color": {"temperature": 3600}}],
+    }).encode("utf-8")
+    s.sendall(gh_exec)
+    hdr = s.recv(4)
+    (plen,) = struct.unpack(">I", hdr)
+    gh_resp = json.loads(s.recv(plen).decode("utf-8"))
+print("QEMU Google Home TCP :3333 EXECUTE ->", json.dumps(gh_resp))
+assert gh_resp["status"] == "SUCCESS"
+assert gh_resp["states"]["brightness"] == 77
+assert gh_resp["states"]["color"]["temperature"] == 3600
+
+# Verify cable-free wireless POST /api/ota streams open_dlight_ged7.bin into next partition (ota_1)!
+app_bin = open("build_qemu/open_dlight_ged7.bin", "rb").read()
+ota_req = urllib.request.Request(
+    "http://127.0.0.1:13380/api/ota",
+    data=app_bin,
+    headers={"Content-Type": "application/octet-stream"},
+    method="POST",
+)
+with urllib.request.urlopen(ota_req, timeout=30.0) as r:
+    ota_res = json.loads(r.read().decode("utf-8"))
+print("QEMU POST /api/ota ->", json.dumps(ota_res))
+assert ota_res["ota_staged"] is True
+assert ota_res["target_partition"] == "ota_1"
+print("QEMU E2E PASSED: /api/info + /api/state + FX + Google Home TCP :3333 + /api/ota + 4 MiB dump verified on Xtensa ESP32!")
 PY
   '

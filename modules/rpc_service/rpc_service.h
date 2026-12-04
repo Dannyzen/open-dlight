@@ -109,4 +109,42 @@ class DLightCoordinator {
   char mac_hex12_[13] = "000000000000";
 };
 
+struct GoogleHomeIdentity {
+  char device_id[24] = "";       // `GL_DID` from `factory_nvs` `google_cfg`
+  char mac_hex12[13] = "000000000000";  // `GL_MAC` uppercase 12-hex
+  char hw_version[8] = "1.2";
+  char sw_version[16] = "3.0.4";
+  uint8_t ipv4[4] = {0, 0, 0, 0};
+};
+
+// Validates the 40-byte Nest Speaker UDP :9478 discovery probe
+// ("476f6f676c654e50455f457269635f5761796e65") and writes the exact unframed
+// JSON reply sent to <sender_ip>:9487. Returns 0 if `probe` does not match.
+[[nodiscard]] size_t HandleGoogleHomeUdpProbe(
+    std::span<const uint8_t> probe,
+    const GoogleHomeIdentity& id,
+    std::span<uint8_t> out_json) noexcept;
+
+// Processes a raw UTF-8 JSON request on TCP :3333 (`QUERY_DEVICE_INFO`,
+// `QUERY_DEVICE_STATES`, `EXECUTE`), validating `deviceId == id.device_id`
+// fail-closed and writing the 4-byte big-endian length-prefixed JSON reply.
+[[nodiscard]] size_t HandleGoogleHomeTcpRequest(
+    std::span<const uint8_t> req_json,
+    const GoogleHomeIdentity& id,
+    DLightCoordinator& coordinator,
+    std::span<uint8_t> out_framed,
+    bool& out_state_changed) noexcept;
+
+// Builds an RFC 6762 mDNS response packet advertising:
+//   - PTR `_ged7._tcp.local.` -> `GLAMP_<device_id>._ged7._tcp.local.`
+//   - SRV `GLAMP_<device_id>._ged7._tcp.local.` -> port 80 `GLAMP_<device_id>.local.`
+//   - TXT `HW=...`, `MAC=...`, `FW=...`, `Model=GLAMP001`
+//   - A   `GLAMP_<device_id>.local.` -> `id.ipv4`
+[[nodiscard]] size_t BuildGed7MdnsResponse(
+    const GoogleHomeIdentity& id,
+    std::span<uint8_t> out_pkt) noexcept;
+
+[[nodiscard]] bool IsGed7MdnsQuery(std::span<const uint8_t> pkt,
+                                   const GoogleHomeIdentity& id) noexcept;
+
 }  // namespace open_dlight::rpc

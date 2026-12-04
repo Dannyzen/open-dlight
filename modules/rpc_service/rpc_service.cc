@@ -48,6 +48,132 @@ uint32_t ParseCommandId(std::span<const uint8_t> json_body) noexcept {
   return 0U;
 }
 
+bool ExtractJsonStringField(std::span<const uint8_t> json,
+                            const char* key_with_quotes,
+                            char* out,
+                            size_t out_cap) noexcept {
+  if (out_cap == 0U) {
+    return false;
+  }
+  out[0] = '\0';
+  const size_t klen = std::strlen(key_with_quotes);
+  if (json.size() < klen + 3U) {
+    return false;
+  }
+  for (size_t i = 0; i + klen < json.size(); ++i) {
+    if (std::memcmp(json.data() + i, key_with_quotes, klen) == 0) {
+      size_t p = i + klen;
+      while (p < json.size() &&
+             (json.data()[p] == ' ' || json.data()[p] == ':' ||
+              json.data()[p] == '\t')) {
+        ++p;
+      }
+      if (p >= json.size() || json.data()[p] != '"') {
+        return false;
+      }
+      ++p;
+      size_t w = 0U;
+      while (p < json.size() && json.data()[p] != '"' && w + 1U < out_cap) {
+        out[w++] = static_cast<char>(json.data()[p++]);
+      }
+      out[w] = '\0';
+      return p < json.size() && json.data()[p] == '"';
+    }
+  }
+  return false;
+}
+
+bool ExtractJsonIntAfterKey(std::span<const uint8_t> json,
+                            const char* key_with_quotes,
+                            uint32_t& out_val) noexcept {
+  const size_t klen = std::strlen(key_with_quotes);
+  if (json.size() < klen + 2U) {
+    return false;
+  }
+  for (size_t i = 0; i + klen < json.size(); ++i) {
+    if (std::memcmp(json.data() + i, key_with_quotes, klen) == 0) {
+      size_t p = i + klen;
+      while (p < json.size() &&
+             (json.data()[p] == ' ' || json.data()[p] == ':' ||
+              json.data()[p] == '\t')) {
+        ++p;
+      }
+      if (p >= json.size() || json.data()[p] < '0' || json.data()[p] > '9') {
+        return false;
+      }
+      uint32_t v = 0U;
+      while (p < json.size() && json.data()[p] >= '0' && json.data()[p] <= '9') {
+        v = v * 10U + static_cast<uint32_t>(json.data()[p] - '0');
+        ++p;
+      }
+      out_val = v;
+      return true;
+    }
+  }
+  return false;
+}
+
+bool ExtractJsonBoolAfterKey(std::span<const uint8_t> json,
+                             const char* key_with_quotes,
+                             bool& out_val) noexcept {
+  const size_t klen = std::strlen(key_with_quotes);
+  if (json.size() < klen + 5U) {
+    return false;
+  }
+  for (size_t i = 0; i + klen < json.size(); ++i) {
+    if (std::memcmp(json.data() + i, key_with_quotes, klen) == 0) {
+      size_t p = i + klen;
+      while (p < json.size() &&
+             (json.data()[p] == ' ' || json.data()[p] == ':' ||
+              json.data()[p] == '\t')) {
+        ++p;
+      }
+      if (p + 4U <= json.size() &&
+          std::memcmp(json.data() + p, "true", 4U) == 0) {
+        out_val = true;
+        return true;
+      }
+      if (p + 5U <= json.size() &&
+          std::memcmp(json.data() + p, "false", 5U) == 0) {
+        out_val = false;
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+bool WriteDnsLabels(std::span<uint8_t> buf,
+                    size_t& pos,
+                    std::initializer_list<const char*> labels) noexcept {
+  for (const char* lbl : labels) {
+    const size_t len = std::strlen(lbl);
+    if (len == 0U || len > 63U || pos + 1U + len >= buf.size()) {
+      return false;
+    }
+    buf[pos++] = static_cast<uint8_t>(len);
+    std::memcpy(buf.data() + pos, lbl, len);
+    pos += len;
+  }
+  if (pos >= buf.size()) {
+    return false;
+  }
+  buf[pos++] = 0U;
+  return true;
+}
+
+void WriteBe16(std::span<uint8_t> buf, size_t& pos, uint16_t v) noexcept {
+  buf[pos++] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+  buf[pos++] = static_cast<uint8_t>(v & 0xFFU);
+}
+
+void WriteBe32(std::span<uint8_t> buf, size_t& pos, uint32_t v) noexcept {
+  buf[pos++] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
+  buf[pos++] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
+  buf[pos++] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
+  buf[pos++] = static_cast<uint8_t>(v & 0xFFU);
+}
+
 }  // namespace
 
 const lighting::ComputedState& DLightCoordinator::SetStateFromHost(
@@ -305,6 +431,244 @@ bool OtaRollbackGuard::PollElapsed(uint32_t elapsed_ms) noexcept {
   pending_verify_ = false;
   if (control_ != nullptr) {
     return control_->RollbackToPreviousSlotAndReboot();
+  }
+  return false;
+}
+
+size_t HandleGoogleHomeUdpProbe(std::span<const uint8_t> probe,
+                                const GoogleHomeIdentity& id,
+                                std::span<uint8_t> out_json) noexcept {
+  constexpr const char* kExpected = "476f6f676c654e50455f457269635f5761796e65";
+  const size_t kLen = std::strlen(kExpected);
+  // Trim optional trailing CR/LF/NUL on UDP probe
+  size_t trimmed = probe.size();
+  while (trimmed > 0U &&
+         (probe[trimmed - 1U] == '\0' || probe[trimmed - 1U] == '\r' ||
+          probe[trimmed - 1U] == '\n')) {
+    --trimmed;
+  }
+  if (trimmed != kLen || std::memcmp(probe.data(), kExpected, kLen) != 0 ||
+      id.device_id[0] == '\0') {
+    return 0U;
+  }
+  const int n = std::snprintf(
+      reinterpret_cast<char*>(out_json.data()),
+      out_json.size(),
+      "{\"deviceId\":\"%s\",\"swVersion\":\"%s\",\"hwVersion\":\"%s\","
+      "\"deviceModel\":\"GLAMP001\"}",
+      id.device_id,
+      id.sw_version,
+      id.hw_version);
+  if (n <= 0 || static_cast<size_t>(n) >= out_json.size()) {
+    return 0U;
+  }
+  return static_cast<size_t>(n);
+}
+
+size_t HandleGoogleHomeTcpRequest(std::span<const uint8_t> req_json,
+                                  const GoogleHomeIdentity& id,
+                                  DLightCoordinator& coordinator,
+                                  std::span<uint8_t> out_framed,
+                                  bool& out_state_changed) noexcept {
+  out_state_changed = false;
+  if (id.device_id[0] == '\0' || out_framed.size() < 64U) {
+    return 0U;
+  }
+
+  char req_did[32]{};
+  if (!ExtractJsonStringField(req_json, "\"deviceId\"", req_did, sizeof(req_did)) ||
+      std::strcmp(req_did, id.device_id) != 0) {
+    return 0U;
+  }
+
+  char cmd_id[48]{};
+  if (!ExtractJsonStringField(req_json, "\"commandId\"", cmd_id, sizeof(cmd_id))) {
+    const uint32_t num_id = ParseCommandId(req_json);
+    (void)std::snprintf(cmd_id, sizeof(cmd_id), "%lu", static_cast<unsigned long>(num_id));
+  }
+
+  char cmd_type[32]{};
+  if (!ExtractJsonStringField(req_json, "\"commandType\"", cmd_type, sizeof(cmd_type))) {
+    return 0U;
+  }
+
+  char* body_ptr = reinterpret_cast<char*>(out_framed.data() + 4U);
+  const size_t body_cap = out_framed.size() - 4U;
+  int body_len = 0;
+
+  if (std::strcmp(cmd_type, "QUERY_DEVICE_INFO") == 0) {
+    body_len = std::snprintf(
+        body_ptr,
+        body_cap,
+        "{\"commandId\":\"%s\",\"deviceId\":\"%s\",\"status\":\"SUCCESS\","
+        "\"swVersion\":\"%s\",\"hwVersion\":\"%s\",\"deviceModel\":\"GLAMP001\"}",
+        cmd_id,
+        id.device_id,
+        id.sw_version,
+        id.hw_version);
+  } else if (std::strcmp(cmd_type, "QUERY_DEVICE_STATES") == 0) {
+    const auto& st = coordinator.state();
+    body_len = std::snprintf(
+        body_ptr,
+        body_cap,
+        "{\"commandId\":\"%s\",\"deviceId\":\"%s\",\"status\":\"SUCCESS\","
+        "\"states\":{\"on\":%s,\"brightness\":%u,\"color\":{\"temperature\":%u}}}",
+        cmd_id,
+        id.device_id,
+        st.on ? "true" : "false",
+        static_cast<unsigned>(st.brightness_pct),
+        static_cast<unsigned>(st.color_temp_kelvin));
+  } else if (std::strcmp(cmd_type, "EXECUTE") == 0) {
+    lighting::StatePatch patch{};
+    bool on_v = false;
+    uint32_t bri_v = 0U;
+    uint32_t temp_v = 0U;
+    if (ExtractJsonBoolAfterKey(req_json, "\"on\"", on_v)) {
+      patch.has_on = true;
+      patch.on = on_v;
+    }
+    if (ExtractJsonIntAfterKey(req_json, "\"brightness\"", bri_v)) {
+      patch.has_brightness = true;
+      patch.brightness_pct = static_cast<uint8_t>(std::min<uint32_t>(bri_v, 100U));
+    }
+    if (ExtractJsonIntAfterKey(req_json, "\"temperature\"", temp_v)) {
+      patch.has_kelvin = true;
+      patch.color_temp_kelvin = static_cast<uint16_t>(temp_v);
+    }
+    const auto& st = coordinator.SetStateFromHost(patch);
+    out_state_changed = true;
+    body_len = std::snprintf(
+        body_ptr,
+        body_cap,
+        "{\"commandId\":\"%s\",\"deviceId\":\"%s\",\"status\":\"SUCCESS\","
+        "\"states\":{\"on\":%s,\"brightness\":%u,\"color\":{\"temperature\":%u}}}",
+        cmd_id,
+        id.device_id,
+        st.on ? "true" : "false",
+        static_cast<unsigned>(st.brightness_pct),
+        static_cast<unsigned>(st.color_temp_kelvin));
+  } else if (std::strcmp(cmd_type, "UPDATE") == 0) {
+    body_len = std::snprintf(
+        body_ptr,
+        body_cap,
+        "{\"commandId\":\"%s\",\"deviceId\":\"%s\",\"status\":\"SUCCESS\","
+        "\"swVersion\":\"%s\"}",
+        cmd_id,
+        id.device_id,
+        id.sw_version);
+  } else {
+    return 0U;
+  }
+
+  if (body_len <= 0 || static_cast<size_t>(body_len) >= body_cap) {
+    return 0U;
+  }
+  const uint32_t ulen = static_cast<uint32_t>(body_len);
+  out_framed[0] = static_cast<uint8_t>((ulen >> 24U) & 0xFFU);
+  out_framed[1] = static_cast<uint8_t>((ulen >> 16U) & 0xFFU);
+  out_framed[2] = static_cast<uint8_t>((ulen >> 8U) & 0xFFU);
+  out_framed[3] = static_cast<uint8_t>(ulen & 0xFFU);
+  return 4U + static_cast<size_t>(body_len);
+}
+
+size_t BuildGed7MdnsResponse(const GoogleHomeIdentity& id,
+                             std::span<uint8_t> out_pkt) noexcept {
+  if (id.device_id[0] == '\0' || out_pkt.size() < 256U) {
+    return 0U;
+  }
+  char inst[36]{};
+  (void)std::snprintf(inst, sizeof(inst), "GLAMP_%s", id.device_id);
+
+  size_t p = 0U;
+  // DNS Header: ID=0, Flags=0x8400 (QR=1, AA=1), QD=0, AN=4, NS=0, AR=0
+  WriteBe16(out_pkt, p, 0x0000U);
+  WriteBe16(out_pkt, p, 0x8400U);
+  WriteBe16(out_pkt, p, 0x0000U);
+  WriteBe16(out_pkt, p, 0x0004U);
+  WriteBe16(out_pkt, p, 0x0000U);
+  WriteBe16(out_pkt, p, 0x0000U);
+
+  // 1) PTR: _ged7._tcp.local. -> GLAMP_<did>._ged7._tcp.local.
+  if (!WriteDnsLabels(out_pkt, p, {"_ged7", "_tcp", "local"})) return 0U;
+  WriteBe16(out_pkt, p, 12U);      // TYPE PTR
+  WriteBe16(out_pkt, p, 0x0001U);  // CLASS IN
+  WriteBe32(out_pkt, p, 120U);     // TTL 120s
+  const size_t ptr_rdlen_pos = p;
+  WriteBe16(out_pkt, p, 0U);
+  const size_t ptr_rdata_start = p;
+  if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"})) return 0U;
+  size_t tmp_pos = ptr_rdlen_pos;
+  WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - ptr_rdata_start));
+
+  // 2) SRV: GLAMP_<did>._ged7._tcp.local. -> priority=0 weight=0 port=80 GLAMP_<did>.local.
+  if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"})) return 0U;
+  WriteBe16(out_pkt, p, 33U);      // TYPE SRV
+  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
+  WriteBe32(out_pkt, p, 120U);
+  const size_t srv_rdlen_pos = p;
+  WriteBe16(out_pkt, p, 0U);
+  const size_t srv_rdata_start = p;
+  WriteBe16(out_pkt, p, 0U);
+  WriteBe16(out_pkt, p, 0U);
+  WriteBe16(out_pkt, p, 80U);
+  if (!WriteDnsLabels(out_pkt, p, {inst, "local"})) return 0U;
+  tmp_pos = srv_rdlen_pos;
+  WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - srv_rdata_start));
+
+  // 3) TXT: GLAMP_<did>._ged7._tcp.local. -> HW=..., MAC=..., FW=..., Model=GLAMP001
+  if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"})) return 0U;
+  WriteBe16(out_pkt, p, 16U);      // TYPE TXT
+  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
+  WriteBe32(out_pkt, p, 120U);
+  const size_t txt_rdlen_pos = p;
+  WriteBe16(out_pkt, p, 0U);
+  const size_t txt_rdata_start = p;
+  char kv_hw[20]{};
+  char kv_mac[24]{};
+  char kv_fw[24]{};
+  (void)std::snprintf(kv_hw, sizeof(kv_hw), "HW=%s", id.hw_version);
+  (void)std::snprintf(kv_mac, sizeof(kv_mac), "MAC=%s", id.mac_hex12);
+  (void)std::snprintf(kv_fw, sizeof(kv_fw), "FW=%s", id.sw_version);
+  for (const char* kv : {static_cast<const char*>(kv_hw),
+                         static_cast<const char*>(kv_mac),
+                         static_cast<const char*>(kv_fw),
+                         "Model=GLAMP001"}) {
+    const size_t klen = std::strlen(kv);
+    if (p + 1U + klen >= out_pkt.size()) return 0U;
+    out_pkt[p++] = static_cast<uint8_t>(klen);
+    std::memcpy(out_pkt.data() + p, kv, klen);
+    p += klen;
+  }
+  tmp_pos = txt_rdlen_pos;
+  WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - txt_rdata_start));
+
+  // 4) A: GLAMP_<did>.local. -> ipv4[0..3]
+  if (!WriteDnsLabels(out_pkt, p, {inst, "local"})) return 0U;
+  WriteBe16(out_pkt, p, 1U);       // TYPE A
+  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
+  WriteBe32(out_pkt, p, 120U);
+  WriteBe16(out_pkt, p, 4U);
+  if (p + 4U > out_pkt.size()) return 0U;
+  std::memcpy(out_pkt.data() + p, id.ipv4, 4U);
+  p += 4U;
+
+  return p;
+}
+
+bool IsGed7MdnsQuery(std::span<const uint8_t> pkt,
+                     const GoogleHomeIdentity& id) noexcept {
+  if (pkt.size() < 12U) {
+    return false;
+  }
+  if (SpanContains(pkt, "_ged7") || SpanContains(pkt, "_services")) {
+    return true;
+  }
+  if (id.device_id[0] != '\0') {
+    char inst[36]{};
+    (void)std::snprintf(inst, sizeof(inst), "GLAMP_%s", id.device_id);
+    if (SpanContains(pkt, inst)) {
+      return true;
+    }
   }
   return false;
 }

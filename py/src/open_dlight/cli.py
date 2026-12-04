@@ -21,7 +21,14 @@ from .codec import (
     DLightFrame,
     decode_usb_json_or_log,
 )
-from .installer import BackupBundle, UsbOtaServer, capture_wifi_backup_and_confirm
+from .installer import (
+    BackupBundle,
+    UsbOtaServer,
+    capture_wifi_backup_and_confirm,
+    extract_factory_device_id,
+    push_wifi_ota_http,
+    push_wifi_ota_tcp3333,
+)
 from .mcp_server import (
     AGENT_SIGNAL_PRESETS,
     AgentLampDriver,
@@ -250,6 +257,24 @@ def build_parser() -> argparse.ArgumentParser:
     p_roll.add_argument("--steps", type=int, default=None)
     p_roll.add_argument("--json", action="store_true")
 
+    p_wota = sub.add_parser(
+        "wifi-ota",
+        help="Push a firmware image wirelessly over Wi-Fi (HTTP :3380 /api/ota or TCP :3333).",
+    )
+    p_wota.add_argument("--host", required=True)
+    p_wota.add_argument("--port", type=int, default=None)
+    p_wota.add_argument("--firmware", type=Path, required=True)
+    p_wota.add_argument(
+        "--via-tcp-3333",
+        action="store_true",
+        help="Use TCP :3333 UPDATE pull flow (preserves stock ota_0 when booting from ota_0).",
+    )
+    p_wota.add_argument("--advertise-host", default=None)
+    p_wota.add_argument("--backup-bundle", type=Path, default=None)
+    p_wota.add_argument("--wait-s", type=float, default=15.0)
+    p_wota.add_argument("--allow-overwrite-ota0", action="store_true")
+    p_wota.add_argument("--i-accept-ota-risk", action="store_true")
+
     return parser
 
 
@@ -302,6 +327,32 @@ def main(
             rollback_after_backup=bool(args.rollback_after_backup),
         )
         print(json.dumps(manifest.to_dict(), indent=2))
+        return 0
+
+    if cmd_name == "wifi-ota":
+        fw_bytes = Path(args.firmware).read_bytes()
+        if args.via_tcp_3333:
+            if not args.advertise_host or not args.backup_bundle:
+                raise ValueError("--via-tcp-3333 requires --advertise-host and --backup-bundle")
+            did = extract_factory_device_id(Path(args.backup_bundle))
+            res_ota = push_wifi_ota_tcp3333(
+                str(args.host),
+                fw_bytes,
+                advertise_host=str(args.advertise_host),
+                device_id=did,
+                port=int(args.port) if args.port is not None else 3333,
+                wait_s=float(args.wait_s),
+                consent_acknowledged=bool(args.i_accept_ota_risk),
+            )
+        else:
+            res_ota = push_wifi_ota_http(
+                str(args.host),
+                fw_bytes,
+                port=int(args.port) if args.port is not None else 3380,
+                allow_overwrite_ota0=bool(args.allow_overwrite_ota0),
+                consent_acknowledged=bool(args.i_accept_ota_risk),
+            )
+        print(json.dumps(res_ota, indent=2))
         return 0
 
     backend: HIDBackend = hid_backend if hid_backend is not None else MacIOKitHIDBackend()

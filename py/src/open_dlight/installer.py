@@ -7,16 +7,19 @@ import http.client
 import http.server
 import io
 import json
+import secrets
 import socketserver
+import struct
 import tarfile
 import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol, Self
+from typing import Any, Protocol, Self
 
 from .codec import DeviceInfoPayload, PwmLutEntry
 from .dump_analyzer import EspAppMetadata, extract_esp_app_metadata
+from .tcp_lan import DLightLanClient, decode_tcp_response_frame, encode_tcp_command
 
 EXPECTED_FLASH_SIZE_BYTES = 4 * 1024 * 1024  # 4 MiB (0x400000)
 OFFSET_PARTITION_TABLE = 0x00008000
@@ -418,3 +421,124 @@ def capture_wifi_backup_and_confirm(
         conn_post.close()
 
     return manifest
+
+
+def extract_factory_device_id(backup_or_flash_path: Path) -> str:
+    """Read `GL_DID` (`deviceId` token) from `factory_nvs` (`0x340000`) in a backup or raw image."""
+    p = Path(backup_or_flash_path)
+    if p.name.endswith((".tar.gz", ".tgz")):
+        _, flash_bytes = BackupBundle.verify_and_load(p)
+    else:
+        flash_bytes = p.read_bytes()
+    if len(flash_bytes) < 0x346000:
+        raise ValueError(f"Image too small ({len(flash_bytes)}B) to contain factory_nvs @ 0x340000")
+
+    part_bytes = flash_bytes[0x340000:0x346000]
+    for page_off in range(0, len(part_bytes), 4096):
+        page = part_bytes[page_off : page_off + 4096]
+        if len(page) < 4096 or page[:4] == b"\xff\xff\xff\xff":
+            continue
+        bitmap = page[32:64]
+        i = 0
+        while i < 126:
+            state = (bitmap[i // 4] >> ((i % 4) * 2)) & 0x3
+            ent = page[64 + i * 32 : 64 + (i + 1) * 32]
+            span = max(1, ent[2])
+            if state == 0x2 and ent[0] != 0 and ent[1] in (0x21, 0x42):
+                key = ent[8:24].split(b"\x00", 1)[0].decode("ascii", errors="replace")
+                if key == "GL_DID":
+                    dlen = struct.unpack_from("<H", ent, 24)[0]
+                    raw_val = page[64 + (i + 1) * 32 : 64 + (i + span) * 32][:dlen]
+                    return raw_val.rstrip(b"\x00").decode("utf-8", errors="replace")
+            i += span
+    raise ValueError("GL_DID entry not found in factory_nvs (0x340000)")
+
+
+def push_wifi_ota_http(
+    host: str,
+    firmware_bytes: bytes,
+    *,
+    port: int = 3380,
+    allow_overwrite_ota0: bool = False,
+    consent_acknowledged: bool = False,
+    timeout_s: float = 30.0,
+) -> dict[str, Any]:
+    """Stream an `0xE9` ESP-IDF firmware binary directly to `POST /api/ota` over Wi-Fi."""
+    if not consent_acknowledged:
+        raise PermissionError(
+            "Explicit user consent required before flashing wireless OTA (--i-accept-ota-risk)"
+        )
+    if len(firmware_bytes) < 65536:
+        raise ValueError("Invalid ESP32 app image: requires >=64 KiB")
+    _ = validate_esp_idf_ota_image(firmware_bytes)
+
+    path = "/api/ota?allow_overwrite_ota0=1" if allow_overwrite_ota0 else "/api/ota"
+    conn = http.client.HTTPConnection(host, port, timeout=timeout_s)
+    try:
+        conn.request(
+            "POST",
+            path,
+            body=firmware_bytes,
+            headers={
+                "Content-Type": "application/octet-stream",
+                "Content-Length": str(len(firmware_bytes)),
+            },
+        )
+        resp = conn.getresponse()
+        raw = resp.read().decode("utf-8", errors="replace")
+        if resp.status >= 400:
+            raise RuntimeError(f"POST {path} failed with HTTP {resp.status}: {raw}")
+        parsed: dict[str, Any] = json.loads(raw)
+        return parsed
+    finally:
+        conn.close()
+
+
+def push_wifi_ota_tcp3333(
+    host: str,
+    firmware_bytes: bytes,
+    *,
+    advertise_host: str,
+    device_id: str,
+    port: int = 3333,
+    wait_s: float = 15.0,
+    consent_acknowledged: bool = False,
+) -> dict[str, Any]:
+    """Cable-free wireless Dual-OTA via TCP `:3333` `UPDATE` (writes `ota_1`, preserves `ota_0`)."""
+    if not consent_acknowledged:
+        raise PermissionError(
+            "Explicit user consent required before serving wireless OTA (--i-accept-ota-risk)"
+        )
+    if len(firmware_bytes) < 65536:
+        raise ValueError("Invalid ESP32 app image: requires >=64 KiB")
+    _ = validate_esp_idf_ota_image(firmware_bytes)
+
+    with UsbOtaServer(
+        firmware_bytes=firmware_bytes,
+        advertise_host=advertise_host,
+        consent_acknowledged=True,
+    ) as srv:
+        lan = DLightLanClient(host, device_id, port=port)
+        cmd_id = f"{int(time.time() * 1000)}_{secrets.token_hex(3)}"
+        raw_req = encode_tcp_command(
+            {
+                "commandId": cmd_id,
+                "deviceId": device_id,
+                "commandType": "UPDATE",
+                "url": srv.ota_url,
+                "commands": [],
+            }
+        )
+        ack = dict(decode_tcp_response_frame(lan._socket_exchange(raw_req)))
+        ack.pop("deviceId", None)
+        time.sleep(max(0.0, wait_s))
+        hits = [
+            {
+                "client_ip": r.client_ip,
+                "path": r.path,
+                "user_agent": r.user_agent,
+                "detected_radio_sdk": r.detected_radio_sdk,
+            }
+            for r in srv.requests_seen
+        ]
+    return {"lan_ack": ack, "ota_http_hits": hits}
