@@ -4,6 +4,7 @@
 #include "modules/rpc_service/rpc_service.h"
 
 #include <array>
+#include <cstring>
 #include <vector>
 
 #include "modules/test_support/unit_test.h"

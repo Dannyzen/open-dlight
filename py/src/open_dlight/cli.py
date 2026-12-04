@@ -401,7 +401,9 @@ def main(
         print(json.dumps(res_ota, indent=2))
         return 0
 
-    backend: HIDBackend = hid_backend if hid_backend is not None else MacIOKitHIDBackend()
+    def _resolve_hid() -> HIDBackend:
+        return hid_backend if hid_backend is not None else MacIOKitHIDBackend()
+
     use_color = sys.stdout.isatty() and not getattr(args, "json", False)
 
     if cmd_name in ("fx", "mcp", "roll", "wait-touch", "presence", "calendar-watch"):
@@ -409,7 +411,7 @@ def main(
             StandaloneHttpLampDriver(str(args.host), port=int(args.port))
             if args.host
             else UsbHidLampDriver(
-                backend,
+                _resolve_hid(),
                 step_delay_s=float(getattr(args, "step_delay", 0.09)),
             )
         )
@@ -481,6 +483,7 @@ def main(
             print(f"Triggered {args.event}: {json.dumps(res_fx)}")
         return 0
 
+    backend: HIDBackend = _resolve_hid()
     try:
         with backend as active:
             client = DLightUsbClient(active)
