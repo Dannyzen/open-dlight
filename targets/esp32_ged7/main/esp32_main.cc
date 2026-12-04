@@ -44,6 +44,13 @@
 #ifdef CONFIG_ETH_USE_OPENETH
 #include "esp_eth.h"
 #endif
+#ifdef CONFIG_BT_NIMBLE_ENABLED
+#include "host/ble_hs.h"
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#endif
+#include <cerrno>
+#include <fcntl.h>
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
@@ -103,6 +110,9 @@ StaticSemaphore_t g_coord_mutex_buf{};
 SemaphoreHandle_t g_coord_mutex = nullptr;
 const char* g_hw_rev_str = "qemu";
 rpc::GoogleHomeIdentity g_gh_identity{};
+rpc::TouchGestureTracker g_touch_tracker{};
+rpc::PresenceAutoWakeEngine g_presence_engine{};
+volatile uint32_t g_ble_adv_seen_count = 0U;
 volatile bool g_mdns_announce_needed = false;
 
 class EspMegawinUartSink final : public rpc::MegawinTxSink {
@@ -485,6 +495,12 @@ void TouchAndPinholeTask(void* /*arg*/) {
         (void)g_boot_ctrl.RollbackToPreviousSlotAndReboot();
       }
     } else {
+      if (pinhole_held_ms >= 100U && pinhole_held_ms < 2000U) {
+        if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          g_touch_tracker.RecordPinholeTap();
+          (void)xSemaphoreGive(g_coord_mutex);
+        }
+      }
       pinhole_held_ms = 0U;
     }
 
@@ -501,8 +517,12 @@ void TouchAndPinholeTask(void* /*arg*/) {
         TouchOtaActivity();
         if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
           const auto cur = g_coordinator.state();
+          g_touch_tracker.RecordPowerTap();
           const auto& st = g_coordinator.NotifyLocalTouchState(
               !cur.on, cur.slider_0_100, cur.brightness_pct);
+          if (!st.on) {
+            g_presence_engine.NotifyManualPowerOff();
+          }
           ApplyHardwareLedc(st);
           (void)xSemaphoreGive(g_coord_mutex);
         }
@@ -512,6 +532,7 @@ void TouchAndPinholeTask(void* /*arg*/) {
         TouchOtaActivity();
         if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
           const auto cur = g_coordinator.state();
+          g_touch_tracker.RecordBrightnessSlide(cur.brightness_pct, bri);
           const auto& st =
               g_coordinator.NotifyLocalTouchState(/*on=*/true, cur.slider_0_100, bri);
           ApplyHardwareLedc(st);
@@ -552,6 +573,196 @@ void PwmAndFxTickTask(void* /*arg*/) {
     }
   }
 }
+
+void ApplyPresenceActionLocked(rpc::PresenceAction action) noexcept {
+  if (action == rpc::PresenceAction::kWakeSunrise) {
+    const auto& cfg = g_presence_engine.config();
+    const auto& st = g_coordinator.StartWaveformFromHost(
+        lighting::WaveformKind::kSunrise,
+        cfg.wake_kelvin,
+        cfg.wake_brightness_pct,
+        3000U,
+        1U);
+    ApplyHardwareLedc(st);
+  } else if (action == rpc::PresenceAction::kAutoPowerOff) {
+    lighting::StatePatch p{};
+    p.has_on = true;
+    p.on = false;
+    const auto& st = g_coordinator.SetStateFromHost(p);
+    ApplyHardwareLedc(st);
+  }
+}
+
+bool ProbeAndroidPhoneOnLan(const char* phone_ip) noexcept {
+  if (phone_ip == nullptr || phone_ip[0] == '\0') {
+    return false;
+  }
+  sockaddr_in dst{};
+  dst.sin_family = AF_INET;
+  dst.sin_port = htons(62078U);
+  if (inet_aton(phone_ip, &dst.sin_addr) == 0) {
+    return false;
+  }
+  const int fd = socket(AF_INET, SOCK_STREAM, IPPROTO_IP);
+  if (fd < 0) {
+    return false;
+  }
+  const int flags = fcntl(fd, F_GETFL, 0);
+  (void)fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+  const int rc =
+      connect(fd, reinterpret_cast<const sockaddr*>(&dst), sizeof(dst));
+  if (rc == 0) {
+    close(fd);
+    return true;
+  }
+  if (errno != EINPROGRESS) {
+    const bool alive = (errno == ECONNREFUSED);
+    close(fd);
+    return alive;
+  }
+  fd_set wfds{};
+  FD_ZERO(&wfds);
+  FD_SET(fd, &wfds);
+  timeval tv{};
+  tv.tv_sec = 0;
+  tv.tv_usec = 800000;  // 800ms ARP + TCP SYN/RST probe
+  bool alive = false;
+  if (select(fd + 1, nullptr, &wfds, nullptr, &tv) > 0) {
+    int so_err = 0;
+    socklen_t slen = sizeof(so_err);
+    if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0) {
+      // Both 0 (accepted) and ECONNREFUSED (TCP RST from Android kernel)
+      // prove the phone is awake and reachable on the local Wi-Fi!
+      alive = (so_err == 0 || so_err == ECONNREFUSED);
+    }
+  }
+  close(fd);
+  return alive;
+}
+
+void PresenceMonitorTask(void* /*arg*/) {
+  uint32_t tick_s = 0U;
+  while (true) {
+    vTaskDelay(pdMS_TO_TICKS(1000));
+    ++tick_s;
+    char phone_ip[20]{};
+    bool enabled = false;
+    int8_t thresh = -68;
+    if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+      const auto& cfg = g_presence_engine.config();
+      enabled = cfg.enabled;
+      thresh = cfg.rssi_threshold_dbm;
+      std::memcpy(phone_ip, cfg.phone_ip, sizeof(phone_ip));
+      const uint64_t now_ms =
+          static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
+      const auto act =
+          g_presence_engine.PollIdle(now_ms, g_coordinator.state().on);
+      ApplyPresenceActionLocked(act);
+      (void)xSemaphoreGive(g_coord_mutex);
+    }
+
+    if (enabled && phone_ip[0] != '\0' && (tick_s % 5U) == 0U) {
+      if (ProbeAndroidPhoneOnLan(phone_ip)) {
+        if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+          const uint64_t now_ms =
+              static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
+          const auto act = g_presence_engine.ObserveSignal(
+              now_ms, thresh, g_coordinator.state().on);
+          ApplyPresenceActionLocked(act);
+          (void)xSemaphoreGive(g_coord_mutex);
+        }
+      }
+    }
+  }
+}
+
+#ifdef CONFIG_BT_NIMBLE_ENABLED
+bool AdvPayloadMatchesFilter(const uint8_t* data,
+                             uint8_t len,
+                             const char* filter) noexcept {
+  if (filter[0] == '\0') {
+    return true;
+  }
+  // Check raw ASCII substring or uppercase hex substring in BLE AD structures
+  char ascii_buf[64]{};
+  char hex_buf[130]{};
+  const size_t n = std::min<size_t>(len, 62U);
+  for (size_t i = 0; i < n; ++i) {
+    const uint8_t b = data[i];
+    ascii_buf[i] = (b >= 32U && b < 127U) ? static_cast<char>(b) : '.';
+    (void)std::snprintf(hex_buf + i * 2U, 3U, "%02X", b);
+  }
+  ascii_buf[n] = '\0';
+  hex_buf[n * 2U] = '\0';
+
+  char low_filter[32]{};
+  for (size_t i = 0; i < sizeof(low_filter) - 1U && filter[i] != '\0'; ++i) {
+    low_filter[i] = (filter[i] >= 'A' && filter[i] <= 'Z')
+                        ? static_cast<char>(filter[i] + 32)
+                        : filter[i];
+  }
+  for (size_t i = 0; ascii_buf[i] != '\0'; ++i) {
+    if (ascii_buf[i] >= 'A' && ascii_buf[i] <= 'Z') {
+      ascii_buf[i] = static_cast<char>(ascii_buf[i] + 32);
+    }
+  }
+  for (size_t i = 0; hex_buf[i] != '\0'; ++i) {
+    if (hex_buf[i] >= 'A' && hex_buf[i] <= 'Z') {
+      hex_buf[i] = static_cast<char>(hex_buf[i] + 32);
+    }
+  }
+  return std::strstr(ascii_buf, low_filter) != nullptr ||
+         std::strstr(hex_buf, low_filter) != nullptr;
+}
+
+void StartBlePassiveDiscovery();
+
+int BleGapDiscCallback(struct ble_gap_event* event, void* /*arg*/) {
+  if (event->type == BLE_GAP_EVENT_DISC) {
+    g_ble_adv_seen_count = g_ble_adv_seen_count + 1U;
+    if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
+      const auto& cfg = g_presence_engine.config();
+      if (cfg.enabled && event->disc.rssi >= cfg.rssi_threshold_dbm &&
+          AdvPayloadMatchesFilter(
+              event->disc.data, event->disc.length_data, cfg.ble_filter)) {
+        const uint64_t now_ms =
+            static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
+        const auto act = g_presence_engine.ObserveSignal(
+            now_ms, event->disc.rssi, g_coordinator.state().on);
+        ApplyPresenceActionLocked(act);
+      }
+      (void)xSemaphoreGive(g_coord_mutex);
+    }
+  } else if (event->type == BLE_GAP_EVENT_DISC_COMPLETE) {
+    StartBlePassiveDiscovery();
+  }
+  return 0;
+}
+
+void StartBlePassiveDiscovery() {
+  ble_gap_disc_params dparams{};
+  dparams.passive = 1;
+  dparams.itvl = 160;   // 100 ms interval
+  dparams.window = 40;  // 25 ms window (gentle 25% duty cycle for Wi-Fi coexist)
+  dparams.filter_duplicates = 0;
+  (void)ble_gap_disc(
+      BLE_OWN_ADDR_PUBLIC, BLE_HS_FOREVER, &dparams, &BleGapDiscCallback, nullptr);
+}
+
+void OnBleSync() { StartBlePassiveDiscovery(); }
+
+void NimbleHostTask(void* /*param*/) {
+  nimble_port_run();
+  nimble_port_freertos_deinit();
+}
+
+void InitBlePresenceObserver() {
+  if (nimble_port_init() == ESP_OK) {
+    ble_hs_cfg.sync_cb = &OnBleSync;
+    nimble_port_freertos_init(&NimbleHostTask);
+  }
+}
+#endif
 
 void DeadmanRollbackTask(void* /*arg*/) {
   TouchOtaActivity();
@@ -907,7 +1118,7 @@ esp_err_t HandleGetInfo(httpd_req_t* req) {
   const int len = std::snprintf(
       json,
       sizeof(json),
-      "{\"project\":\"open_dlight\",\"version\":\"0.3.0\",\"hw_rev\":\"%s\","
+      "{\"project\":\"open_dlight\",\"version\":\"0.4.0\",\"hw_rev\":\"%s\","
       "\"mac_address\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
       "\"google_home_bridge\":%s,"
       "\"running_partition\":\"%s\",\"next_partition\":\"%s\","
@@ -946,6 +1157,175 @@ esp_err_t HandleGetState(httpd_req_t* req) {
   }
   char json[320]{};
   const int len = FormatStateJson(json, sizeof(json), st);
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, json, len);
+}
+
+esp_err_t HandleGetTouch(httpd_req_t* req) {
+  TouchOtaActivity();
+  char query[96]{};
+  char sim[24]{};
+  if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+    (void)httpd_query_key_value(query, "simulate_gesture", sim, sizeof(sim));
+  }
+
+  uint32_t seq = 0U;
+  rpc::TouchGesture gest = rpc::TouchGesture::kNone;
+  lighting::ComputedState st{};
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    if (std::strcmp(sim, "power_tap") == 0) {
+      g_touch_tracker.RecordSimulated(rpc::TouchGesture::kPowerTap);
+    } else if (std::strcmp(sim, "slider_down") == 0) {
+      g_touch_tracker.RecordSimulated(rpc::TouchGesture::kSliderDown);
+    } else if (std::strcmp(sim, "slider_up") == 0) {
+      g_touch_tracker.RecordSimulated(rpc::TouchGesture::kSliderUp);
+    }
+    seq = g_touch_tracker.touch_seq();
+    gest = g_touch_tracker.last_gesture();
+    st = g_coordinator.state();
+    (void)xSemaphoreGive(g_coord_mutex);
+  }
+
+  char json[256]{};
+  const int len = std::snprintf(
+      json,
+      sizeof(json),
+      "{\"touch_seq\":%lu,\"last_gesture\":\"%s\",\"on\":%s,"
+      "\"brightness_pct\":%u,\"color_temp_kelvin\":%u}",
+      static_cast<unsigned long>(seq),
+      rpc::TouchGestureName(gest),
+      st.on ? "true" : "false",
+      static_cast<unsigned>(st.brightness_pct),
+      static_cast<unsigned>(st.color_temp_kelvin));
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, json, len);
+}
+
+int FormatPresenceJson(char* buf, size_t cap) noexcept {
+  const auto& cfg = g_presence_engine.config();
+  return std::snprintf(
+      buf,
+      cap,
+      "{\"enabled\":%s,\"present\":%s,\"rssi_threshold_dbm\":%d,"
+      "\"last_rssi_dbm\":%d,\"auto_off_timeout_s\":%lu,\"wake_kelvin\":%u,"
+      "\"wake_brightness_pct\":%u,\"ble_filter\":\"%s\",\"phone_ip\":\"%s\","
+      "\"ble_adv_seen_count\":%lu}",
+      cfg.enabled ? "true" : "false",
+      g_presence_engine.is_present() ? "true" : "false",
+      static_cast<int>(cfg.rssi_threshold_dbm),
+      static_cast<int>(g_presence_engine.last_rssi_dbm()),
+      static_cast<unsigned long>(cfg.auto_off_timeout_ms / 1000U),
+      static_cast<unsigned>(cfg.wake_kelvin),
+      static_cast<unsigned>(cfg.wake_brightness_pct),
+      cfg.ble_filter,
+      cfg.phone_ip,
+      static_cast<unsigned long>(g_ble_adv_seen_count));
+}
+
+esp_err_t HandleGetPresence(httpd_req_t* req) {
+  TouchOtaActivity();
+  char json[384]{};
+  int len = 0;
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+    len = FormatPresenceJson(json, sizeof(json));
+    (void)xSemaphoreGive(g_coord_mutex);
+  }
+  httpd_resp_set_type(req, "application/json");
+  return httpd_resp_send(req, json, len);
+}
+
+bool ParseJsonSignedInt(const char* body, const char* key, int& out) noexcept {
+  const char* pos = std::strstr(body, key);
+  if (pos == nullptr) return false;
+  pos += std::strlen(key);
+  while (*pos == ' ' || *pos == ':' || *pos == '\t') ++pos;
+  if ((*pos < '0' || *pos > '9') && *pos != '-') return false;
+  out = static_cast<int>(std::strtol(pos, nullptr, 10));
+  return true;
+}
+
+bool ParseJsonStrField(const char* body,
+                       const char* key,
+                       char* out,
+                       size_t cap) noexcept {
+  const char* pos = std::strstr(body, key);
+  if (pos == nullptr || cap == 0U) return false;
+  pos += std::strlen(key);
+  while (*pos == ' ' || *pos == ':' || *pos == '\t') ++pos;
+  if (*pos != '"') return false;
+  ++pos;
+  size_t w = 0U;
+  while (*pos != '\0' && *pos != '"' && w + 1U < cap) {
+    out[w++] = *pos++;
+  }
+  out[w] = '\0';
+  return *pos == '"';
+}
+
+esp_err_t HandlePostPresence(httpd_req_t* req) {
+  TouchOtaActivity();
+  char body[384]{};
+  const int total = req->content_len;
+  if (total <= 0 || total >= static_cast<int>(sizeof(body))) {
+    return httpd_resp_send_err(
+        req, HTTPD_400_BAD_REQUEST, "Invalid JSON body length");
+  }
+  int received = 0;
+  while (received < total) {
+    const int r = httpd_req_recv(req, body + received, total - received);
+    if (r <= 0) {
+      return httpd_resp_send_err(req, HTTPD_400_BAD_REQUEST, "Incomplete body");
+    }
+    received += r;
+  }
+  body[received] = '\0';
+
+  char json[384]{};
+  int len = 0;
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
+    rpc::PresenceConfig cfg = g_presence_engine.config();
+    bool en = cfg.enabled;
+    if (ParseJsonBoolField(body, "\"enabled\"", en)) {
+      cfg.enabled = en;
+    }
+    int rssi_val = 0;
+    if (ParseJsonSignedInt(body, "\"rssi_threshold_dbm\"", rssi_val)) {
+      cfg.rssi_threshold_dbm =
+          static_cast<int8_t>(std::clamp(rssi_val, -100, -25));
+    }
+    uint32_t timeout_s = 0U;
+    if (ParseJsonIntField(body, "\"auto_off_timeout_s\"", timeout_s)) {
+      cfg.auto_off_timeout_ms = std::max<uint32_t>(timeout_s, 5U) * 1000U;
+    }
+    uint32_t wk_k = 0U;
+    if (ParseJsonIntField(body, "\"wake_kelvin\"", wk_k)) {
+      cfg.wake_kelvin = static_cast<uint16_t>(wk_k);
+    }
+    uint32_t wk_b = 0U;
+    if (ParseJsonIntField(body, "\"wake_brightness_pct\"", wk_b)) {
+      cfg.wake_brightness_pct =
+          static_cast<uint8_t>(std::clamp<uint32_t>(wk_b, 1U, 100U));
+    }
+    (void)ParseJsonStrField(
+        body, "\"ble_filter\"", cfg.ble_filter, sizeof(cfg.ble_filter));
+    (void)ParseJsonStrField(
+        body, "\"phone_ip\"", cfg.phone_ip, sizeof(cfg.phone_ip));
+    g_presence_engine.Configure(cfg);
+
+    int sim_rssi = 0;
+    if (ParseJsonSignedInt(body, "\"simulate_rssi\"", sim_rssi)) {
+      const uint64_t now_ms =
+          static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
+      const auto act = g_presence_engine.ObserveSignal(
+          now_ms,
+          static_cast<int8_t>(std::clamp(sim_rssi, -120, 0)),
+          g_coordinator.state().on);
+      ApplyPresenceActionLocked(act);
+    }
+
+    len = FormatPresenceJson(json, sizeof(json));
+    (void)xSemaphoreGive(g_coord_mutex);
+  }
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, json, len);
 }
@@ -1167,7 +1547,7 @@ void StartControlHttpServer() {
   httpd_config_t config = HTTPD_DEFAULT_CONFIG();
   config.server_port = kHttpControlPort;
   config.stack_size = 8192;
-  config.max_uri_handlers = 10;
+  config.max_uri_handlers = 14;
   httpd_handle_t server = nullptr;
   if (httpd_start(&server, &config) != ESP_OK) {
     ESP_LOGE(kLogTag, "Failed starting HTTP server on :%u", kHttpControlPort);
@@ -1177,6 +1557,9 @@ void StartControlHttpServer() {
       {"/api/info", HTTP_GET, HandleGetInfo, nullptr},
       {"/api/state", HTTP_GET, HandleGetState, nullptr},
       {"/api/state", HTTP_POST, HandlePostState, nullptr},
+      {"/api/touch", HTTP_GET, HandleGetTouch, nullptr},
+      {"/api/presence", HTTP_GET, HandleGetPresence, nullptr},
+      {"/api/presence", HTTP_POST, HandlePostPresence, nullptr},
       {"/api/ota", HTTP_POST, HandlePostOta, nullptr},
       {"/api/flash.bin", HTTP_GET, HandleGetFlashBin, nullptr},
       {"/api/confirm", HTTP_POST, HandlePostConfirm, nullptr},
@@ -1359,8 +1742,12 @@ extern "C" void app_main(void) {
   xTaskCreate(&MegawinUartRxTask, "megawin_uart", 4096, nullptr, 10, nullptr);
   xTaskCreate(&TouchAndPinholeTask, "ged7_touch", 4096, nullptr, 8, nullptr);
   InitReuseNvsWifiStation();
+#ifdef CONFIG_BT_NIMBLE_ENABLED
+  InitBlePresenceObserver();
+#endif
 #endif
   xTaskCreate(&PwmAndFxTickTask, "dlight_fx", 4096, nullptr, 9, nullptr);
+  xTaskCreate(&PresenceMonitorTask, "dlight_pres", 4096, nullptr, 5, nullptr);
   xTaskCreate(&GoogleHomeTcpServerTask, "gh_tcp_3333", 6144, nullptr, 6, nullptr);
   xTaskCreate(&GoogleHomeUdpDiscoveryTask, "gh_udp_9478", 4096, nullptr, 5, nullptr);
   xTaskCreate(&GoogleHomeMdnsTask, "gh_mdns_5353", 4096, nullptr, 5, nullptr);

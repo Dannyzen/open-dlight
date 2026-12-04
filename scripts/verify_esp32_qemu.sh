@@ -130,6 +130,39 @@ assert gh_resp["status"] == "SUCCESS"
 assert gh_resp["states"]["brightness"] == 77
 assert gh_resp["states"]["color"]["temperature"] == 3600
 
+# Verify v0.4.0 Tap-to-Approve (/api/touch) & Sit-to-Wake Presence (/api/presence)!
+with urllib.request.urlopen("http://127.0.0.1:13380/api/touch?simulate_gesture=power_tap", timeout=2.0) as r:
+    t_resp = json.loads(r.read().decode("utf-8"))
+print("QEMU GET /api/touch ->", json.dumps(t_resp))
+assert t_resp["touch_seq"] >= 1
+assert t_resp["last_gesture"] == "power_tap"
+
+off_req = urllib.request.Request(
+    "http://127.0.0.1:13380/api/state",
+    data=json.dumps({"on": False}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+urllib.request.urlopen(off_req, timeout=2.0).read()
+
+pres_req = urllib.request.Request(
+    "http://127.0.0.1:13380/api/presence",
+    data=json.dumps({"enabled": True, "rssi_threshold_dbm": -65, "simulate_rssi": -55}).encode("utf-8"),
+    headers={"Content-Type": "application/json"},
+    method="POST",
+)
+with urllib.request.urlopen(pres_req, timeout=2.0) as r:
+    p_resp = json.loads(r.read().decode("utf-8"))
+print("QEMU POST /api/presence ->", json.dumps(p_resp))
+assert p_resp["enabled"] is True
+assert p_resp["present"] is True
+
+with urllib.request.urlopen("http://127.0.0.1:13380/api/state", timeout=2.0) as r:
+    woke_st = json.loads(r.read().decode("utf-8"))
+print("QEMU GET /api/state (after Sit-to-Wake):", json.dumps(woke_st))
+assert woke_st["on"] is True
+assert woke_st["waveform"] == "sunrise"
+
 # Verify cable-free wireless POST /api/ota streams open_dlight_ged7.bin into next partition (ota_1)!
 app_bin = open("build_qemu/open_dlight_ged7.bin", "rb").read()
 ota_req = urllib.request.Request(

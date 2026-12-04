@@ -147,4 +147,72 @@ struct GoogleHomeIdentity {
 [[nodiscard]] bool IsGed7MdnsQuery(std::span<const uint8_t> pkt,
                                    const GoogleHomeIdentity& id) noexcept;
 
+enum class TouchGesture : uint8_t {
+  kNone = 0,
+  kPowerTap = 1,
+  kSliderUp = 2,
+  kSliderDown = 3,
+  kPinholeTap = 4,
+};
+
+[[nodiscard]] const char* TouchGestureName(TouchGesture g) noexcept;
+
+class TouchGestureTracker {
+ public:
+  void RecordPowerTap() noexcept;
+  void RecordPinholeTap() noexcept;
+  void RecordBrightnessSlide(uint8_t prev_bri, uint8_t new_bri) noexcept;
+  void RecordSimulated(TouchGesture g) noexcept;
+
+  [[nodiscard]] uint32_t touch_seq() const noexcept { return touch_seq_; }
+  [[nodiscard]] TouchGesture last_gesture() const noexcept {
+    return last_gesture_;
+  }
+
+ private:
+  uint32_t touch_seq_ = 0;
+  TouchGesture last_gesture_ = TouchGesture::kNone;
+};
+
+struct PresenceConfig {
+  bool enabled = false;
+  int8_t rssi_threshold_dbm = -68;
+  uint32_t auto_off_timeout_ms = 600000U;  // 10 minutes
+  uint16_t wake_kelvin = 4500U;
+  uint8_t wake_brightness_pct = 75U;
+  char ble_filter[32] = "";   // Device name or UUID hex substring (Android BLE)
+  char phone_ip[20] = "";     // Optional zero-app Android LAN IP (e.g. 192.0.2.x)
+};
+
+enum class PresenceAction : uint8_t {
+  kNone = 0,
+  kWakeSunrise = 1,
+  kAutoPowerOff = 2,
+};
+
+class PresenceAutoWakeEngine {
+ public:
+  void Configure(const PresenceConfig& cfg) noexcept { cfg_ = cfg; }
+  [[nodiscard]] const PresenceConfig& config() const noexcept { return cfg_; }
+  [[nodiscard]] bool is_present() const noexcept { return present_; }
+  [[nodiscard]] int8_t last_rssi_dbm() const noexcept { return last_rssi_dbm_; }
+
+  // Notify when the user manually turns the lamp OFF while present so we don't
+  // immediately re-wake until they leave and return.
+  void NotifyManualPowerOff() noexcept;
+
+  PresenceAction ObserveSignal(uint64_t now_ms,
+                               int8_t rssi_dbm,
+                               bool lamp_currently_on) noexcept;
+
+  PresenceAction PollIdle(uint64_t now_ms, bool lamp_currently_on) noexcept;
+
+ private:
+  PresenceConfig cfg_{};
+  bool present_ = false;
+  bool suppressed_until_departure_ = false;
+  int8_t last_rssi_dbm_ = -127;
+  uint64_t last_seen_ms_ = 0;
+};
+
 }  // namespace open_dlight::rpc

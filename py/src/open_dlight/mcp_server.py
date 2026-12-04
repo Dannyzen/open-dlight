@@ -93,6 +93,15 @@ AGENT_SIGNAL_PRESETS: dict[str, AgentSignalPreset] = {
         period_ms=900,
         default_cycles=0,
     ),
+    "meeting_warning_5m": AgentSignalPreset(
+        name="meeting_warning_5m",
+        description="Calm 4800K crisp daylight 3-breath nudge 5 minutes before a calendar meeting.",
+        waveform="breathe",
+        kelvin=4800,
+        brightness_pct=88,
+        period_ms=1600,
+        default_cycles=3,
+    ),
 }
 
 
@@ -143,6 +152,22 @@ class AgentLampDriver(Protocol):
         cycles: int = 1,
         pendulum: bool = True,
         steps: int | None = None,
+    ) -> dict[str, Any]: ...
+
+    def wait_for_touch(
+        self, *, timeout_s: float = 60.0, poll_interval_s: float = 0.35
+    ) -> dict[str, Any]: ...
+
+    def configure_presence(
+        self,
+        *,
+        enabled: bool | None = None,
+        rssi_threshold_dbm: int | None = None,
+        auto_off_timeout_s: int | None = None,
+        wake_kelvin: int | None = None,
+        wake_brightness_pct: int | None = None,
+        ble_filter: str | None = None,
+        phone_ip: str | None = None,
     ) -> dict[str, Any]: ...
 
 
@@ -284,6 +309,83 @@ class StandaloneHttpLampDriver:
             "pendulum": pendulum,
             "final_state": last_resp,
         }
+
+    def wait_for_touch(
+        self, *, timeout_s: float = 60.0, poll_interval_s: float = 0.35
+    ) -> dict[str, Any]:
+        base_state = self._request_json("GET", "/api/state")
+        base_touch = self._request_json("GET", "/api/touch")
+        base_seq = int(base_touch.get("touch_seq", 0))
+
+        # Pulse warm 2600K amber continuously until user taps or swipes
+        self._request_json(
+            "POST",
+            "/api/state",
+            {
+                "waveform": "double_pulse",
+                "color_temp_kelvin": 2600,
+                "brightness_pct": 90,
+                "period_ms": 1100,
+                "cycles": 0,
+            },
+        )
+        deadline = time.monotonic() + max(0.05, float(timeout_s))
+        step = max(0.01, float(poll_interval_s))
+        decision = "timeout"
+        gesture = "none"
+
+        while time.monotonic() < deadline:
+            time.sleep(step)
+            cur = self._request_json("GET", "/api/touch")
+            if int(cur.get("touch_seq", 0)) > base_seq:
+                gesture = str(cur.get("last_gesture", "power_tap"))
+                decision = "rejected" if gesture == "slider_down" else "approved"
+                if decision == "approved":
+                    self.signal_event("task_complete_cool_chime", cycles=1)
+                break
+
+        restored = self.set_light(
+            on=bool(base_state.get("on", False)),
+            brightness_pct=int(base_state.get("brightness_pct", 50)),
+            kelvin=int(base_state.get("color_temp_kelvin", 4000)),
+        )
+        return {
+            "decision": decision,
+            "gesture": gesture,
+            "transport": "standalone_http",
+            "restored_state": restored,
+        }
+
+    def configure_presence(
+        self,
+        *,
+        enabled: bool | None = None,
+        rssi_threshold_dbm: int | None = None,
+        auto_off_timeout_s: int | None = None,
+        wake_kelvin: int | None = None,
+        wake_brightness_pct: int | None = None,
+        ble_filter: str | None = None,
+        phone_ip: str | None = None,
+    ) -> dict[str, Any]:
+        patch: dict[str, Any] = {}
+        if enabled is not None:
+            patch["enabled"] = bool(enabled)
+        if rssi_threshold_dbm is not None:
+            patch["rssi_threshold_dbm"] = int(rssi_threshold_dbm)
+        if auto_off_timeout_s is not None:
+            patch["auto_off_timeout_s"] = max(5, int(auto_off_timeout_s))
+        if wake_kelvin is not None:
+            _ = kelvin_to_slider(int(wake_kelvin))
+            patch["wake_kelvin"] = int(wake_kelvin)
+        if wake_brightness_pct is not None:
+            patch["wake_brightness_pct"] = max(1, _validate_brightness(int(wake_brightness_pct)))
+        if ble_filter is not None:
+            patch["ble_filter"] = str(ble_filter)[:31]
+        if phone_ip is not None:
+            patch["phone_ip"] = str(phone_ip)[:19]
+        if not patch:
+            return self._request_json("GET", "/api/presence")
+        return self._request_json("POST", "/api/presence", patch)
 
 
 class UsbHidLampDriver:
@@ -446,6 +548,63 @@ class UsbHidLampDriver:
             "final_state": {"on": True, "brightness_pct": last_b, "color_temp_kelvin": last_k},
         }
 
+    def wait_for_touch(
+        self, *, timeout_s: float = 60.0, poll_interval_s: float = 0.35
+    ) -> dict[str, Any]:
+        from .codec import OPCODE_EVENT_STATE
+
+        with self._backend as active:
+            client = DLightUsbClient(active)
+            base = client.get_state()
+            base_on = bool(base.power)
+            base_bri = base.brightness if base.brightness is not None else 50
+            base_slider = base.color_temp_raw if base.color_temp_raw is not None else 50
+
+            deadline = time.monotonic() + max(0.05, float(timeout_s))
+            step = max(0.01, float(poll_interval_s))
+            decision = "timeout"
+            gesture = "none"
+
+            while time.monotonic() < deadline:
+                for frm in client.poll_frames(step):
+                    if frm.opcode == OPCODE_EVENT_STATE and frm.crc_valid:
+                        if frm.brightness is not None and frm.brightness <= 20:
+                            decision = "rejected"
+                            gesture = "slider_down"
+                        else:
+                            decision = "approved"
+                            gesture = "power_tap"
+                        break
+                if decision != "timeout":
+                    break
+
+            client.set_state(power=base_on, brightness=base_bri, color_temp_raw=base_slider)
+            return {"decision": decision, "gesture": gesture, "transport": "usb_hid_0x55aa"}
+
+    def configure_presence(
+        self,
+        *,
+        enabled: bool | None = None,
+        rssi_threshold_dbm: int | None = None,
+        auto_off_timeout_s: int | None = None,
+        wake_kelvin: int | None = None,
+        wake_brightness_pct: int | None = None,
+        ble_filter: str | None = None,
+        phone_ip: str | None = None,
+    ) -> dict[str, Any]:
+        _ = (
+            enabled,
+            rssi_threshold_dbm,
+            auto_off_timeout_s,
+            wake_kelvin,
+            wake_brightness_pct,
+            ble_filter,
+            phone_ip,
+        )
+        raise RuntimeError(
+            "BLE/Wi-Fi sit-to-wake presence runs on standalone Pigweed HTTP :3380 (--host <ip>)"
+        )
+
 
 MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -530,6 +689,42 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "dlight_wait_for_touch",
+        "description": (
+            "Pulse the lamp warm 2600K amber and block until the human physically taps the "
+            "lamp base to APPROVE (`power_tap` / `slider_up`) or swipes brightness down <=20% "
+            "to REJECT (`slider_down`). Restores previous lamp state afterward."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "timeout_s": {"type": "number", "minimum": 0.05, "maximum": 600.0},
+                "poll_interval_s": {"type": "number", "minimum": 0.01, "maximum": 5.0},
+            },
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "dlight_configure_presence",
+        "description": (
+            "Configure or inspect on-device BLE + Android Wi-Fi 'Sit-to-Wake' proximity "
+            "auto-on/auto-off on the ESP32 (`ble_filter` name/UUID and/or zero-app `phone_ip`)."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "enabled": {"type": "boolean"},
+                "rssi_threshold_dbm": {"type": "integer", "minimum": -100, "maximum": -25},
+                "auto_off_timeout_s": {"type": "integer", "minimum": 5, "maximum": 86400},
+                "wake_kelvin": {"type": "integer", "minimum": MIN_KELVIN, "maximum": MAX_KELVIN},
+                "wake_brightness_pct": {"type": "integer", "minimum": 1, "maximum": 100},
+                "ble_filter": {"type": "string"},
+                "phone_ip": {"type": "string"},
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -598,6 +793,21 @@ class McpStdioServer:
                         duration_s=float(args.get("duration_s", 6.0)),
                         cycles=int(args.get("cycles", 1)),
                         pendulum=bool(args.get("pendulum", True)),
+                    )
+                elif tool_name == "dlight_wait_for_touch":
+                    payload = self._driver.wait_for_touch(
+                        timeout_s=float(args.get("timeout_s", 60.0)),
+                        poll_interval_s=float(args.get("poll_interval_s", 0.35)),
+                    )
+                elif tool_name == "dlight_configure_presence":
+                    payload = self._driver.configure_presence(
+                        enabled=args.get("enabled"),
+                        rssi_threshold_dbm=args.get("rssi_threshold_dbm"),
+                        auto_off_timeout_s=args.get("auto_off_timeout_s"),
+                        wake_kelvin=args.get("wake_kelvin"),
+                        wake_brightness_pct=args.get("wake_brightness_pct"),
+                        ble_filter=args.get("ble_filter"),
+                        phone_ip=args.get("phone_ip"),
                     )
                 else:
                     raise ValueError(f"Unknown MCP tool: {tool_name!r}")

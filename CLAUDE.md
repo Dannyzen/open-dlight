@@ -1,6 +1,6 @@
 # Project Instructions for AI Agents
 
-This file provides instructions and context for AI coding agents working on this project.
+Read [`AGENTS.md`](AGENTS.md) for the complete architecture map, hardware safety invariants (`0x40` DFU block, `24V` USB isolation, `1,050`-permille `14W` cap, Dual-OTA `ota_0` preservation), and verification gates.
 
 <!-- BEGIN BEADS INTEGRATION v:1 profile:minimal hash:1105d646 -->
 ## Beads Issue Tracker
@@ -57,21 +57,18 @@ This protocol applies when ending a Beads implementation workflow. It is subordi
 - If a required sync or push is blocked, stop and report the exact command and error.
 <!-- END BEADS INTEGRATION -->
 
+## Quick Verification Commands
 
-## Build & Test
+```sh
+# Python SDK + MCP + Calendar Watcher (>=95% coverage)
+(cd py && uv run ruff check src tests && uv run mypy src tests && uv run pytest --cov=open_dlight)
 
-_Add your build and test commands here_
+# WebHID Studio + WebSerial Installer (>=95% coverage)
+(cd web && pnpm typecheck && pnpm lint && pnpm test:coverage && pnpm build)
 
-```bash
-# Example:
-# npm install
-# npm test
+# #![no_std] Rust pw_kernel Core
+(cd rust/dlight_pw_kernel_core && cargo fmt --check && cargo clippy --all-targets -- -D warnings && cargo test --locked)
+
+# C++20 Pigweed Modules + Xtensa ESP32 QEMU + ESP-IDF Firmware
+./bazelw test //:unit_tests && ./scripts/verify_esp32_qemu.sh && ./scripts/build_esp32_idf.sh
 ```
-
-## Architecture Overview
-
-_Add a brief overview of your project architecture_
-
-## Conventions & Patterns
-
-_Add your project-specific conventions here_

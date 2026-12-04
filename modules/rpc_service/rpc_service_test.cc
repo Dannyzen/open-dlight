@@ -247,6 +247,47 @@ TEST(RpcServiceTest, GoogleHomeLocalSdkUdpTcpAndMdnsBridge) {
       std::span<const uint8_t>(mdns_pkt.data(), mdns_n), id));
 }
 
+TEST(RpcServiceTest, TouchGestureTrackerAndPresenceAutoWakeStateMachine) {
+  TouchGestureTracker touch;
+  EXPECT_EQ(touch.touch_seq(), static_cast<uint32_t>(0));
+  touch.RecordPowerTap();
+  EXPECT_EQ(touch.touch_seq(), static_cast<uint32_t>(1));
+  EXPECT_EQ(touch.last_gesture(), TouchGesture::kPowerTap);
+  touch.RecordBrightnessSlide(/*prev_bri=*/60, /*new_bri=*/10);
+  EXPECT_EQ(touch.touch_seq(), static_cast<uint32_t>(2));
+  EXPECT_EQ(touch.last_gesture(), TouchGesture::kSliderDown);
+  touch.RecordBrightnessSlide(/*prev_bri=*/10, /*new_bri=*/80);
+  EXPECT_EQ(touch.last_gesture(), TouchGesture::kSliderUp);
+
+  PresenceAutoWakeEngine pres;
+  PresenceConfig cfg{};
+  cfg.enabled = true;
+  cfg.rssi_threshold_dbm = -68;
+  cfg.auto_off_timeout_ms = 10000U;
+  pres.Configure(cfg);
+
+  // Weak signal (-85 dBm < -68 dBm) ignored; strong signal (-60 dBm) wakes lamp!
+  EXPECT_EQ(pres.ObserveSignal(1000, -85, /*lamp_currently_on=*/false),
+            PresenceAction::kNone);
+  EXPECT_EQ(pres.ObserveSignal(1500, -60, /*lamp_currently_on=*/false),
+            PresenceAction::kWakeSunrise);
+  EXPECT_TRUE(pres.is_present());
+
+  // Manual power-off while present suppresses re-wake until user departs and returns!
+  pres.NotifyManualPowerOff();
+  EXPECT_EQ(pres.ObserveSignal(2000, -58, /*lamp_currently_on=*/false),
+            PresenceAction::kNone);
+
+  // User walks away for >= 10,000 ms -> departs (and if lamp were on, auto-powers off)
+  EXPECT_EQ(pres.PollIdle(12500, /*lamp_currently_on=*/true),
+            PresenceAction::kAutoPowerOff);
+  EXPECT_FALSE(pres.is_present());
+
+  // User sits back down at desk -> auto-wakes again!
+  EXPECT_EQ(pres.ObserveSignal(15000, -62, /*lamp_currently_on=*/false),
+            PresenceAction::kWakeSunrise);
+}
+
 }  // namespace
 }  // namespace open_dlight::rpc
 

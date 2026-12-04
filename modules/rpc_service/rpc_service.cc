@@ -673,4 +673,90 @@ bool IsGed7MdnsQuery(std::span<const uint8_t> pkt,
   return false;
 }
 
+const char* TouchGestureName(TouchGesture g) noexcept {
+  switch (g) {
+    case TouchGesture::kPowerTap:
+      return "power_tap";
+    case TouchGesture::kSliderUp:
+      return "slider_up";
+    case TouchGesture::kSliderDown:
+      return "slider_down";
+    case TouchGesture::kPinholeTap:
+      return "pinhole_tap";
+    case TouchGesture::kNone:
+    default:
+      return "none";
+  }
+}
+
+void TouchGestureTracker::RecordPowerTap() noexcept {
+  ++touch_seq_;
+  last_gesture_ = TouchGesture::kPowerTap;
+}
+
+void TouchGestureTracker::RecordPinholeTap() noexcept {
+  ++touch_seq_;
+  last_gesture_ = TouchGesture::kPinholeTap;
+}
+
+void TouchGestureTracker::RecordBrightnessSlide(uint8_t prev_bri,
+                                                uint8_t new_bri) noexcept {
+  if (new_bri == prev_bri) {
+    return;
+  }
+  ++touch_seq_;
+  if (new_bri <= 20U || (prev_bri > new_bri && (prev_bri - new_bri) >= 12U)) {
+    last_gesture_ = TouchGesture::kSliderDown;
+  } else {
+    last_gesture_ = TouchGesture::kSliderUp;
+  }
+}
+
+void TouchGestureTracker::RecordSimulated(TouchGesture g) noexcept {
+  if (g == TouchGesture::kNone) {
+    return;
+  }
+  ++touch_seq_;
+  last_gesture_ = g;
+}
+
+void PresenceAutoWakeEngine::NotifyManualPowerOff() noexcept {
+  if (present_) {
+    suppressed_until_departure_ = true;
+  }
+}
+
+PresenceAction PresenceAutoWakeEngine::ObserveSignal(
+    uint64_t now_ms,
+    int8_t rssi_dbm,
+    bool lamp_currently_on) noexcept {
+  if (!cfg_.enabled || rssi_dbm < cfg_.rssi_threshold_dbm) {
+    return PresenceAction::kNone;
+  }
+  last_rssi_dbm_ = rssi_dbm;
+  last_seen_ms_ = now_ms;
+  const bool was_present = present_;
+  present_ = true;
+  if (!was_present && !suppressed_until_departure_ && !lamp_currently_on) {
+    return PresenceAction::kWakeSunrise;
+  }
+  return PresenceAction::kNone;
+}
+
+PresenceAction PresenceAutoWakeEngine::PollIdle(
+    uint64_t now_ms, bool lamp_currently_on) noexcept {
+  if (!cfg_.enabled || !present_) {
+    return PresenceAction::kNone;
+  }
+  if (now_ms >= last_seen_ms_ &&
+      (now_ms - last_seen_ms_) >= static_cast<uint64_t>(cfg_.auto_off_timeout_ms)) {
+    present_ = false;
+    suppressed_until_departure_ = false;
+    if (lamp_currently_on) {
+      return PresenceAction::kAutoPowerOff;
+    }
+  }
+  return PresenceAction::kNone;
+}
+
 }  // namespace open_dlight::rpc

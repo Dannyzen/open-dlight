@@ -12,6 +12,7 @@ idf_component_register(
         "../../.."
     REQUIRES
         app_update
+        bt
         driver
         esp_eth
         esp_event

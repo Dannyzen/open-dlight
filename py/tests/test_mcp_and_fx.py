@@ -167,6 +167,8 @@ def test_mcp_stdio_jsonrpc_lifecycle_usb_driver_redacts_secrets() -> None:
         "dlight_set_light",
         "dlight_signal_agent_event",
         "dlight_roll_spectrum",
+        "dlight_wait_for_touch",
+        "dlight_configure_presence",
     }
 
     # Off-safe staging on id=5 left `on == False`!

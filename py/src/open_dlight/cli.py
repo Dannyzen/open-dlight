@@ -13,6 +13,13 @@ from pathlib import Path
 
 from ._macos_iokit import MacIOKitHIDBackend
 from .artifact_intel import inspect_esp32_dump_artifact
+from .calendar_alert import (
+    CalendarEvent,
+    check_and_alert_upcoming_meetings,
+    fetch_ics_url,
+    parse_ics_events,
+    parse_json_events,
+)
 from .codec import (
     OPCODE_ACK,
     OPCODE_EVENT_STATE,
@@ -275,6 +282,45 @@ def build_parser() -> argparse.ArgumentParser:
     p_wota.add_argument("--allow-overwrite-ota0", action="store_true")
     p_wota.add_argument("--i-accept-ota-risk", action="store_true")
 
+    p_wt = sub.add_parser(
+        "wait-touch",
+        help="Pulse warm amber and block until user taps lamp to approve or swipes down to reject.",
+    )
+    p_wt.add_argument("--host", default=None)
+    p_wt.add_argument("--port", type=int, default=3380)
+    p_wt.add_argument("--timeout", type=float, default=60.0)
+    p_wt.add_argument("--json", action="store_true")
+
+    p_pres = sub.add_parser(
+        "presence",
+        help="Configure or inspect BLE + Android Wi-Fi 'Sit-to-Wake' proximity on ESP32.",
+    )
+    p_pres.add_argument("--host", required=True)
+    p_pres.add_argument("--port", type=int, default=3380)
+    pres_en = p_pres.add_mutually_exclusive_group()
+    pres_en.add_argument("--enable", action="store_true")
+    pres_en.add_argument("--disable", action="store_true")
+    p_pres.add_argument("--phone-ip", default=None, help="Zero-app Android LAN IP on Wi-Fi.")
+    p_pres.add_argument("--ble-filter", default=None, help="BLE name or UUID hex substring.")
+    p_pres.add_argument("--rssi-threshold", type=int, default=None)
+    p_pres.add_argument("--auto-off-s", type=int, default=None)
+    p_pres.add_argument("--wake-kelvin", type=int, default=None)
+    p_pres.add_argument("--wake-bright", type=int, default=None)
+
+    p_cal = sub.add_parser(
+        "calendar-watch",
+        help="Check .ics/JSON calendar events and trigger a 5-minute meeting warning on the lamp.",
+    )
+    p_cal.add_argument("--host", default=None)
+    p_cal.add_argument("--port", type=int, default=3380)
+    p_cal.add_argument("--ics-file", type=Path, default=None)
+    p_cal.add_argument("--ics-url", default=None)
+    p_cal.add_argument("--events-json", type=Path, default=None)
+    p_cal.add_argument("--lead-minutes", type=float, default=5.0)
+    p_cal.add_argument("--state-file", type=Path, default=None)
+    p_cal.add_argument("--now-iso", default=None)
+    p_cal.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -358,7 +404,7 @@ def main(
     backend: HIDBackend = hid_backend if hid_backend is not None else MacIOKitHIDBackend()
     use_color = sys.stdout.isatty() and not getattr(args, "json", False)
 
-    if cmd_name in ("fx", "mcp", "roll"):
+    if cmd_name in ("fx", "mcp", "roll", "wait-touch", "presence", "calendar-watch"):
         driver: AgentLampDriver = (
             StandaloneHttpLampDriver(str(args.host), port=int(args.port))
             if args.host
@@ -369,6 +415,48 @@ def main(
         )
         if cmd_name == "mcp":
             McpStdioServer(driver).serve_streams(sys.stdin, sys.stdout)
+            return 0
+        if cmd_name == "wait-touch":
+            res_wt = driver.wait_for_touch(timeout_s=float(args.timeout))
+            print(json.dumps(res_wt, indent=2 if args.json else None))
+            return 0 if res_wt.get("decision") == "approved" else 1
+        if cmd_name == "presence":
+            en_flag = True if args.enable else (False if args.disable else None)
+            res_pr = driver.configure_presence(
+                enabled=en_flag,
+                rssi_threshold_dbm=args.rssi_threshold,
+                auto_off_timeout_s=args.auto_off_s,
+                wake_kelvin=args.wake_kelvin,
+                wake_brightness_pct=args.wake_bright,
+                ble_filter=args.ble_filter,
+                phone_ip=args.phone_ip,
+            )
+            print(json.dumps(res_pr, indent=2))
+            return 0
+        if cmd_name == "calendar-watch":
+            cal_events: list[CalendarEvent] = []
+            if args.ics_file is not None:
+                cal_events.extend(parse_ics_events(Path(args.ics_file).read_text(encoding="utf-8")))
+            if args.ics_url:
+                cal_events.extend(parse_ics_events(fetch_ics_url(str(args.ics_url))))
+            if args.events_json is not None:
+                raw_items = json.loads(Path(args.events_json).read_text(encoding="utf-8"))
+                items = raw_items.get("value", []) if isinstance(raw_items, dict) else raw_items
+                cal_events.extend(parse_json_events(items))
+            now_dt = (
+                datetime.fromisoformat(str(args.now_iso).replace("Z", "+00:00"))
+                if args.now_iso
+                else None
+            )
+            fired = check_and_alert_upcoming_meetings(
+                cal_events,
+                driver,
+                now_utc=now_dt,
+                lead_minutes=float(args.lead_minutes),
+                state_file=args.state_file,
+            )
+            out_obj = {"checked_events": len(cal_events), "triggered": fired}
+            print(json.dumps(out_obj, indent=2 if args.json else None))
             return 0
         if cmd_name == "roll":
             res_roll = driver.roll_spectrum(
