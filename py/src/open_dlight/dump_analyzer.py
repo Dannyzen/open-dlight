@@ -9,6 +9,7 @@ PARTITION_TABLE_OFFSET = 0x8000
 PARTITION_TABLE_MAX_LEN = 0xC00
 ESP_PARTITION_MAGIC = b"\xaa\x50"
 ESP_APP_DESC_MAGIC = (0xABCD5432).to_bytes(4, "little")
+ESP_IMAGE_MAGIC = 0xE9
 
 
 @dataclass(frozen=True, slots=True)

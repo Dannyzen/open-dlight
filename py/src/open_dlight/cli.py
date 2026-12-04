@@ -12,6 +12,7 @@ from datetime import datetime
 from pathlib import Path
 
 from ._macos_iokit import MacIOKitHIDBackend
+from .artifact_intel import inspect_esp32_dump_artifact
 from .codec import (
     OPCODE_ACK,
     OPCODE_EVENT_STATE,
@@ -20,7 +21,6 @@ from .codec import (
     DLightFrame,
     decode_usb_json_or_log,
 )
-from .dump_analyzer import extract_esp_app_metadata, parse_esp32_partition_table
 from .installer import BackupBundle, UsbOtaServer, capture_wifi_backup_and_confirm
 from .tcp_lan import DLightLanClient
 from .usb_hid import DLightUsbClient, HIDBackend
@@ -230,30 +230,23 @@ def main(
         return 0
 
     if cmd_name == "analyze-dump":
-        data = Path(args.image).read_bytes()
-        parts = parse_esp32_partition_table(data)
-        app_meta = extract_esp_app_metadata(data)
+        report = inspect_esp32_dump_artifact(Path(args.image))
         if args.json:
-            print(
-                json.dumps(
-                    {
-                        "partitions": [p.to_dict() for p in parts],
-                        "app_metadata": app_meta.to_dict() if app_meta else None,
-                    },
-                    indent=2,
-                )
-            )
+            print(json.dumps(report, indent=2))
         else:
-            if app_meta is not None:
+            for app in report["apps"]:
+                part_tag = f"[{app['partition']}] " if "partition" in app else ""
                 print(
-                    f"App: {app_meta.project_name} v{app_meta.version} "
-                    f"(IDF {app_meta.idf_ver}, {app_meta.compile_date} {app_meta.compile_time})"
+                    f"App {part_tag}{app['project_name']} v{app['version']} "
+                    f"(IDF {app['idf_ver']}, {app['compile_date']} {app['compile_time']})"
                 )
-            for p in parts:
+            for p in report["partitions"]:
                 print(
-                    f"{p.label:14s} type=0x{p.part_type:02x} sub=0x{p.subtype:02x} "
-                    f"offset=0x{p.offset:06x} size={p.size}B"
+                    f"{p['label']:14s} type={p['type']} sub={p['subtype']} "
+                    f"offset={p['offset_hex']} size={p['size_bytes']}B"
                 )
+            if report["ged7_hardware_profile"]:
+                print("GED7 Pinout:", json.dumps(report["ged7_hardware_profile"]))
         return 0
 
     if cmd_name == "wifi-backup":
