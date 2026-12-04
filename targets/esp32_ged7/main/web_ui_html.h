@@ -45,6 +45,13 @@ body{
 }
 .orb-ring:active{transform:scale(.95)}
 .pwr-lbl{font-weight:700;font-size:1.05rem;letter-spacing:.06em;text-shadow:0 1px 6px rgba(0,0,0,.55)}
+.pwr-btn{
+  background:#1f2a3c;color:var(--text);border:1px solid var(--border);border-radius:999px;
+  padding:9px 22px;font-size:.86rem;font-weight:700;cursor:pointer;letter-spacing:.02em;
+  transition:background .15s,border-color .15s,transform .12s;
+}
+.pwr-btn.is-on{border-color:var(--accent);background:#28344b}
+.pwr-btn:active{transform:scale(.96)}
 .stats{display:flex;gap:10px;flex-wrap:wrap;justify-content:center;font-size:.82rem;color:var(--muted)}
 .stats b{color:var(--text);font-variant-numeric:tabular-nums}
 .card{background:var(--card);border:1px solid var(--border);border-radius:18px;padding:16px}
@@ -95,6 +102,7 @@ button.action{
     <div class="orb-ring" id="orb" title="Tap to toggle power">
       <span class="pwr-lbl" id="pwrLbl">OFF</span>
     </div>
+    <button type="button" class="pwr-btn" id="pwrBtn">Turn On</button>
     <div class="stats">
       <span>Bright <b id="stBri">--%</b></span> ·
       <span>Temp <b id="stKel">----K</b></span> ·
@@ -162,6 +170,8 @@ button.action{
     const kel = s.color_temp_kelvin ?? 4000;
     const wf = s.waveform || 'none';
     $('pwrLbl').textContent = curOn ? 'ON' : 'OFF';
+    $('pwrBtn').textContent = curOn ? 'Turn Off' : 'Turn On';
+    $('pwrBtn').classList.toggle('is-on', curOn);
     $('stBri').textContent = bri + '%';
     $('stKel').textContent = kel + 'K';
     $('stWave').textContent = wf === 'none' ? 'steady' : wf;
@@ -217,7 +227,13 @@ button.action{
     }
   }
 
-  $('orb').addEventListener('click', () => postState({on: !curOn, waveform: 'none'}, curOn ? 'Turned off' : 'Turned on'));
+  function togglePower() {
+    clearTimeout(debounceTimer);
+    dragging = false;
+    postState({on: !curOn, waveform: 'none'}, curOn ? 'Turned off' : 'Turned on');
+  }
+  $('orb').addEventListener('click', togglePower);
+  $('pwrBtn').addEventListener('click', togglePower);
 
   function scheduleSliderSend() {
     $('briVal').textContent = $('briRange').value + '%';

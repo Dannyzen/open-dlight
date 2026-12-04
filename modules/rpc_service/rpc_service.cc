@@ -759,6 +759,124 @@ void TouchGestureTracker::RecordSimulated(TouchGesture g) noexcept {
   last_gesture_ = g;
 }
 
+Wtc401TouchOutput Wtc401TouchDecoder::Step(
+    uint32_t dt_ms,
+    bool int0_low,
+    uint8_t spi0_byte,
+    bool int1_low,
+    uint8_t spi1_byte,
+    const lighting::ComputedState& cur) noexcept {
+  Wtc401TouchOutput out{};
+  out.on = cur.on;
+  out.slider_0_100 = cur.slider_0_100;
+  out.brightness_pct = cur.brightness_pct;
+
+  if (power_cooldown_ms_ > 0U) {
+    power_cooldown_ms_ =
+        (power_cooldown_ms_ > dt_ms) ? (power_cooldown_ms_ - dt_ms) : 0U;
+  }
+
+  if (int0_low || int1_low) {
+    int_stuck_ms_ += dt_ms;
+    if (int_stuck_ms_ >= 10000U) {
+      int_stuck_ms_ = 0U;
+      periodic_reinit_ms_ = 0U;
+      power_key_latched_ = false;
+      release_clear_ms_ = 0U;
+      idle_spi_ms_ = 0U;
+      last_raw0_ = 0xFFU;
+      last_raw1_ = 0xFFU;
+      out.needs_reinit = true;
+      return out;
+    }
+  } else {
+    int_stuck_ms_ = 0U;
+    periodic_reinit_ms_ += dt_ms;
+    if (periodic_reinit_ms_ >= 600000U) {
+      periodic_reinit_ms_ = 0U;
+      out.needs_reinit = true;
+    }
+  }
+
+  if (int0_low) {
+    release_clear_ms_ = 0U;
+    if (spi0_byte >= 0x80U && spi0_byte <= 0x8FU) {
+      idle_spi_ms_ = 0U;
+      if (!power_key_latched_ && power_cooldown_ms_ == 0U) {
+        power_key_latched_ = true;
+        power_cooldown_ms_ = 300U;
+        last_raw0_ = 0xFFU;
+        out.has_update = true;
+        out.toggle_power = true;
+        out.on = !cur.on;
+        if (out.on && out.brightness_pct == 0U) {
+          out.brightness_pct = 50U;
+        }
+        return out;
+      }
+    } else if (spi0_byte >= 1U && spi0_byte <= 63U) {
+      idle_spi_ms_ = 0U;
+      if (!power_key_latched_ && power_cooldown_ms_ == 0U && cur.on) {
+        const int diff = (last_raw0_ == 0xFFU)
+                             ? 100
+                             : ((spi0_byte >= last_raw0_)
+                                    ? static_cast<int>(spi0_byte - last_raw0_)
+                                    : static_cast<int>(last_raw0_ - spi0_byte));
+        if (diff >= 2) {
+          last_raw0_ = spi0_byte;
+          const uint32_t clamped = std::min<uint32_t>(spi0_byte, 52U);
+          const uint8_t bri = static_cast<uint8_t>(std::clamp<uint32_t>(
+              ((clamped - 1U) * 99U) / 51U + 1U, 1U, 100U));
+          if (bri != cur.brightness_pct) {
+            out.has_update = true;
+            out.brightness_slid = true;
+            out.on = true;
+            out.brightness_pct = bri;
+          }
+        }
+      }
+    } else {
+      idle_spi_ms_ += dt_ms;
+      if (idle_spi_ms_ >= 75U) {
+        power_key_latched_ = false;
+        last_raw0_ = 0xFFU;
+      }
+    }
+  } else {
+    idle_spi_ms_ = 0U;
+    release_clear_ms_ += dt_ms;
+    if (release_clear_ms_ >= 50U) {
+      power_key_latched_ = false;
+      last_raw0_ = 0xFFU;
+    }
+  }
+
+  if (int1_low) {
+    if (spi1_byte >= 1U && spi1_byte <= 63U && !power_key_latched_ &&
+        power_cooldown_ms_ == 0U && out.on) {
+      const int diff = (last_raw1_ == 0xFFU)
+                           ? 100
+                           : ((spi1_byte >= last_raw1_)
+                                  ? static_cast<int>(spi1_byte - last_raw1_)
+                                  : static_cast<int>(last_raw1_ - spi1_byte));
+      if (diff >= 2) {
+        last_raw1_ = spi1_byte;
+        const uint32_t clamped = std::min<uint32_t>(spi1_byte, 52U);
+        const uint8_t slider =
+            static_cast<uint8_t>(((clamped - 1U) * 100U) / 51U);
+        if (slider != out.slider_0_100) {
+          out.has_update = true;
+          out.slider_0_100 = slider;
+        }
+      }
+    }
+  } else {
+    last_raw1_ = 0xFFU;
+  }
+
+  return out;
+}
+
 void PresenceAutoWakeEngine::NotifyManualPowerOff() noexcept {
   if (present_) {
     suppressed_until_departure_ = true;
