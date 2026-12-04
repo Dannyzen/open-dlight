@@ -14,7 +14,11 @@ import {
   type EspBootloaderLike,
   WebInstallerWorkflow,
 } from "./installer_workflow.js";
-import { DLightWebHidController, type WebHidPortLike } from "./webhid_controller.js";
+import {
+  DLightWebHidController,
+  type WebHidPortLike,
+  parseIpFromEsp32Log,
+} from "./webhid_controller.js";
 
 interface BrowserHIDDevice {
   readonly opened: boolean;
@@ -80,6 +84,18 @@ export class DLightStudioApp extends LitElement {
       margin-bottom: 1rem;
       font-size: 0.92rem;
     }
+    .status-pill {
+      background: #0d1117;
+      border: 1px solid #30363d;
+      border-left: 4px solid #58a6ff;
+      padding: 0.65rem 0.9rem;
+      border-radius: 6px;
+      margin: 0.75rem 0;
+      font-size: 0.92rem;
+    }
+    .status-pill.ok {
+      border-left-color: #3fb950;
+    }
     button {
       background: #238636;
       color: #fff;
@@ -96,9 +112,19 @@ export class DLightStudioApp extends LitElement {
     }
     .row {
       display: flex;
+      flex-wrap: wrap;
       align-items: center;
       gap: 1rem;
       margin: 0.75rem 0;
+    }
+    input[type="text"],
+    input[type="password"],
+    input[type="url"] {
+      background: #0d1117;
+      color: #e6edf3;
+      border: 1px solid #30363d;
+      border-radius: 6px;
+      padding: 0.45rem 0.65rem;
     }
     code {
       background: #0d1117;
@@ -108,6 +134,7 @@ export class DLightStudioApp extends LitElement {
   `;
 
   @state() private declare connected: boolean;
+  @state() private declare busyWifi: boolean;
   @state() private declare power: boolean;
   @state() private declare brightness: number;
   @state() private declare warmth: number;
@@ -116,6 +143,7 @@ export class DLightStudioApp extends LitElement {
   @state() private declare esp32IpAddress: string;
   @state() private declare wifiSsid: string;
   @state() private declare wifiPassword: string;
+  @state() private declare wifiStatusLog: string;
   @state() private declare otaUrl: string;
   @state() private declare statusLog: string;
   @state() private declare backupReady: boolean;
@@ -126,6 +154,7 @@ export class DLightStudioApp extends LitElement {
   public constructor() {
     super();
     this.connected = false;
+    this.busyWifi = false;
     this.power = false;
     this.brightness = 50;
     this.warmth = 50;
@@ -134,6 +163,8 @@ export class DLightStudioApp extends LitElement {
     this.esp32IpAddress = "";
     this.wifiSsid = "";
     this.wifiPassword = "";
+    this.wifiStatusLog =
+      "Connect WebHID above first, then click 'Reboot ESP32 & Read IP' (if Wi-Fi is already saved) or enter SSID + Password to provision.";
     this.otaUrl = "";
     this.statusLog = "Ready. Leave 24V unplugged unless using an ADuM3160 USB isolator.";
     this.backupReady = false;
@@ -196,65 +227,115 @@ export class DLightStudioApp extends LitElement {
   }
 
   private async connectWebHid(): Promise<void> {
-    const nav = navigator as unknown as {
-      hid?: {
-        requestDevice(opts: {
-          filters: Array<{ vendorId: number; productId: number }>;
-        }): Promise<BrowserHIDDevice[]>;
+    try {
+      const nav = navigator as unknown as {
+        hid?: {
+          getDevices?: () => Promise<BrowserHIDDevice[]>;
+          requestDevice(opts: {
+            filters: Array<{ vendorId: number; productId: number }>;
+          }): Promise<BrowserHIDDevice[]>;
+        };
       };
-    };
-    if (!nav.hid) {
-      this.statusLog = "WebHID requires Chrome/Edge on desktop.";
-      return;
-    }
-    const devices = await nav.hid.requestDevice({
-      filters: [{ vendorId: VENDOR_ID, productId: PRODUCT_ID }],
-    });
-    const dev = devices[0];
-    if (!dev) return;
-
-    const ctrl = new DLightWebHidController(new BrowserHidAdapter(dev));
-    ctrl.onTouchEvent((frame) => {
-      if (frame.power !== null) this.power = frame.power;
-      if (frame.brightness !== null) this.brightness = frame.brightness;
-      if (frame.colorTempRaw !== null) this.warmth = frame.colorTempRaw;
-    });
-    ctrl.onEsp32Log((text) => {
-      const prefix = "Connected with IP Address:";
-      if (text.includes(prefix)) {
-        this.esp32IpAddress = text.split(prefix)[1]?.trim() ?? "";
+      if (!nav.hid) {
+        this.statusLog = "WebHID requires desktop Google Chrome or Edge.";
+        return;
       }
-    });
-    await ctrl.connect();
-    this.controller = ctrl;
-    this.connected = true;
-    this.deviceInfo = await ctrl.getDeviceInfo();
-    const espInfo = await ctrl.queryEsp32Info();
-    this.esp32SwVersion = String(espInfo["swVersion"] ?? "");
-    const st = await ctrl.getState();
-    this.power = st.power ?? false;
-    this.brightness = st.brightness ?? 50;
-    this.warmth = st.colorTempRaw ?? 50;
-    this.statusLog = `Connected to ${this.deviceInfo.model} (ESP32 SW ${this.esp32SwVersion || "unknown"})`;
+      let devices = nav.hid.getDevices ? await nav.hid.getDevices() : [];
+      devices = devices.filter((d) => Boolean(d));
+      if (devices.length === 0) {
+        devices = await nav.hid.requestDevice({
+          filters: [{ vendorId: VENDOR_ID, productId: PRODUCT_ID }],
+        });
+      }
+      const dev = devices[0];
+      if (!dev) {
+        this.statusLog =
+          "No WebHID device selected. Note: if using an embedded IDE preview pane, open http://127.0.0.1:5173/ in full desktop Google Chrome so macOS shows the USB chooser.";
+        return;
+      }
+
+      const ctrl = new DLightWebHidController(new BrowserHidAdapter(dev));
+      ctrl.onTouchEvent((frame) => {
+        if (frame.power !== null) this.power = frame.power;
+        if (frame.brightness !== null) this.brightness = frame.brightness;
+        if (frame.colorTempRaw !== null) this.warmth = frame.colorTempRaw;
+      });
+      ctrl.onEsp32Log((text) => {
+        const ip = parseIpFromEsp32Log(text);
+        if (ip) {
+          this.esp32IpAddress = ip;
+          this.wifiStatusLog = `Wi-Fi connected! Live LAN IP: ${ip}`;
+        }
+      });
+      await ctrl.connect();
+      this.controller = ctrl;
+      this.connected = true;
+      this.deviceInfo = await ctrl.getDeviceInfo();
+      const espInfo = await ctrl.queryEsp32Info();
+      this.esp32SwVersion = String(espInfo["swVersion"] ?? "");
+      const st = await ctrl.getState();
+      this.power = st.power ?? false;
+      this.brightness = st.brightness ?? 50;
+      this.warmth = st.colorTempRaw ?? 50;
+      this.statusLog = `Connected to ${this.deviceInfo.model} (MAC ${this.deviceInfo.macAddress}, ESP32 SW ${this.esp32SwVersion || "unknown"})`;
+      this.wifiStatusLog =
+        "USB tunnel ready! Click 'Reboot ESP32 & Read IP' to read current Wi-Fi IP (~5s), or enter SSID + Password and click 'Provision Wi-Fi Over USB'.";
+    } catch (err) {
+      this.statusLog = `WebHID connection error: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   private async provisionWifi(): Promise<void> {
-    if (!this.controller || !this.wifiSsid) return;
-    const ack = await this.controller.provisionWifiOverUsb(this.wifiSsid, this.wifiPassword);
+    if (!this.controller || !this.wifiSsid || this.busyWifi) return;
+    const targetSsid = this.wifiSsid;
+    const pass = this.wifiPassword;
     this.wifiPassword = "";
-    this.statusLog = `USB Wi-Fi provision (${this.wifiSsid}): ${String(ack["status"] ?? "SENT")}`;
+    this.busyWifi = true;
+    this.wifiStatusLog = `Saving Wi-Fi '${targetSsid}' over USB (0x0741) and rebooting ESP32 (0x0752) to acquire DHCP IP (~5–8s)...`;
+    try {
+      const res = await this.controller.provisionWifiAndAwaitIp(targetSsid, pass, 12000);
+      if (res.ipAddress) {
+        this.esp32IpAddress = res.ipAddress;
+        this.wifiStatusLog = `Wi-Fi '${targetSsid}' provisioned (${res.status})! Live LAN IP: ${res.ipAddress}`;
+      } else {
+        this.wifiStatusLog = `Wi-Fi '${targetSsid}' saved (${res.status}), but no DHCP IP arrived within 12s. Verify 2.4 GHz SSID/password (ESP32 does not support 5 GHz-only networks) and click 'Reboot ESP32 & Read IP'.`;
+      }
+    } catch (err) {
+      this.wifiStatusLog = `Wi-Fi provision failed: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      this.busyWifi = false;
+    }
   }
 
   private async rebootEsp32(): Promise<void> {
-    if (!this.controller) return;
-    await this.controller.rebootEsp32OverUsb();
-    this.statusLog = "ESP32 rebooting over USB (0x0750)... awaiting Wi-Fi DHCP IP on 0x0742.";
+    if (!this.controller || this.busyWifi) return;
+    this.busyWifi = true;
+    this.wifiStatusLog =
+      "Rebooting internal ESP32 over USB (0x0752)... waiting ~5s for Wi-Fi DHCP IP on 0x0742...";
+    try {
+      const ip = await this.controller.rebootAndAwaitIp(12000);
+      if (ip) {
+        this.esp32IpAddress = ip;
+        this.wifiStatusLog = `ESP32 online! Live LAN IP: ${ip}`;
+      } else {
+        this.wifiStatusLog =
+          "ESP32 rebooted, but no DHCP IP arrived within 12s (ensure 2.4 GHz Wi-Fi credentials are provisioned).";
+      }
+    } catch (err) {
+      this.wifiStatusLog = `Reboot error: ${err instanceof Error ? err.message : String(err)}`;
+    } finally {
+      this.busyWifi = false;
+    }
   }
 
   private async triggerUsbOta(): Promise<void> {
     if (!this.controller || !this.otaUrl) return;
-    const ack = await this.controller.triggerUsbOtaUpdate(this.otaUrl);
-    this.statusLog = `USB Dual-OTA (ota_1) UPDATE response: ${String(ack["status"] ?? "SENT")}`;
+    try {
+      const ack = await this.controller.triggerUsbOtaUpdate(this.otaUrl);
+      this.wifiStatusLog = `USB Dual-OTA (ota_1) UPDATE response: ${String(ack["status"] ?? "SENT")}`;
+    } catch (err) {
+      this.wifiStatusLog = `Dual-OTA error: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   private async updateLamp(patch: {
@@ -263,10 +344,14 @@ export class DLightStudioApp extends LitElement {
     colorTempRaw?: number;
   }): Promise<void> {
     if (!this.controller) return;
-    const st = await this.controller.setState(patch);
-    this.power = st.power ?? false;
-    this.brightness = st.brightness ?? this.brightness;
-    this.warmth = st.colorTempRaw ?? this.warmth;
+    try {
+      const st = await this.controller.setState(patch);
+      this.power = st.power ?? false;
+      this.brightness = st.brightness ?? this.brightness;
+      this.warmth = st.colorTempRaw ?? this.warmth;
+    } catch (err) {
+      this.statusLog = `Set state error: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   public override render(): unknown {
@@ -275,12 +360,13 @@ export class DLightStudioApp extends LitElement {
       <div class="warn">
         <strong>Electrical Isolation Rule:</strong> Do not connect the 24V barrel supply
         and an un-isolated host USB-C cable simultaneously without verifying VBUS or
-        inserting an <code>ADuM3160</code> (12 Mb/s) USB isolator.
+        inserting an <code>ADuM3160</code> (12 Mb/s) USB isolator. (Note: 5V USB powers
+        the ESP32, Wi-Fi, and touch bar; unplug USB-C and plug in 24V to light the 14W LED ring!)
       </div>
 
       <div class="card">
-        <h2>1. Stock Lamp Live Control (Chrome WebHID)</h2>
-        <p>${this.statusLog}</p>
+        <h2>1. Stock &amp; Standalone Lamp Live Control (Chrome WebHID)</h2>
+        <div class="status-pill ${this.connected ? "ok" : ""}">${this.statusLog}</div>
         <button @click=${() => void this.connectWebHid()} ?disabled=${this.connected}>
           ${this.connected ? "Connected (0x18d1:0x800b)" : "Connect Google dLight (WebHID)"}
         </button>
@@ -322,17 +408,22 @@ export class DLightStudioApp extends LitElement {
       </div>
 
       <div class="card">
-        <h2>2. Zero-SoftAP USB Wi-Fi &amp; Screwdriver-Free Dual-OTA (0x0741 / 0x0750)</h2>
+        <h2>2. Zero-SoftAP USB Wi-Fi &amp; Screwdriver-Free Dual-OTA (0x0741 / 0x0752)</h2>
         <p>
-          Talks directly to the internal ESP32 over 5V USB power alone—no pinhole reset,
-          no SoftAP switching, and Dual-OTA writes exclusively to inactive <code>ota_1</code>
-          while keeping stock Google <code>ota_0</code> intact.
-          ${this.esp32IpAddress ? html`<strong>Live LAN IP:</strong> <code>${this.esp32IpAddress}</code>` : null}
+          Talks directly to the internal ESP32 over 5V USB power alone (2.4 GHz Wi-Fi).
+          Provisioning saves credentials to NVS and automatically reboots the ESP32 so it
+          reports its live DHCP IP.
         </p>
+        <div class="status-pill ${this.esp32IpAddress ? "ok" : ""}">
+          ${this.wifiStatusLog}
+          ${this.esp32IpAddress
+            ? html` — <strong>Live LAN IP:</strong> <code>${this.esp32IpAddress}</code>`
+            : null}
+        </div>
         <div class="row">
           <input
             type="text"
-            placeholder="Wi-Fi SSID"
+            placeholder="2.4 GHz Wi-Fi SSID"
             .value=${this.wifiSsid}
             @input=${(e: Event) => {
               this.wifiSsid = (e.target as HTMLInputElement).value;
@@ -346,10 +437,16 @@ export class DLightStudioApp extends LitElement {
               this.wifiPassword = (e.target as HTMLInputElement).value;
             }}
           />
-          <button ?disabled=${!this.connected || !this.wifiSsid} @click=${() => void this.provisionWifi()}>
-            Provision Wi-Fi Over USB
+          <button
+            ?disabled=${!this.connected || !this.wifiSsid || this.busyWifi}
+            @click=${() => void this.provisionWifi()}
+          >
+            ${this.busyWifi ? "Working (~5s)..." : "Provision Wi-Fi Over USB"}
           </button>
-          <button ?disabled=${!this.connected} @click=${() => void this.rebootEsp32()}>
+          <button
+            ?disabled=${!this.connected || this.busyWifi}
+            @click=${() => void this.rebootEsp32()}
+          >
             Reboot ESP32 &amp; Read IP
           </button>
         </div>

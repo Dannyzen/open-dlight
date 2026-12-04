@@ -232,6 +232,42 @@ describe("WebHID Controller & Fail-Closed WebSerial Installer", () => {
     expect(port.opened).toBe(false);
   });
 
+  it("provisions Wi-Fi over USB, auto-reboots ESP32 (0x0752), survives malformed 0x0742 boot logs, and resolves DHCP IP", async () => {
+    const port = new FakeWebHidPort();
+    const ctrl = new DLightWebHidController(port);
+    await ctrl.connect();
+
+    // Inject truncated/non-JSON 0x0742 boot chatter — must never throw inside inputreport!
+    port.emitFrame(buildFrame(OPCODE_JSON_OR_LOG, new Uint8Array([0xff, 0xff, 0x41]), 0x02));
+    port.emitFrame(
+      buildFrame(
+        OPCODE_JSON_OR_LOG,
+        new Uint8Array([0x00, 0x0b, ...new TextEncoder().encode('"status":no')]),
+        0x03,
+      ),
+    );
+
+    const res = await ctrl.provisionWifiAndAwaitIp("LabWifi", "fake-pass", 500);
+    expect(res.status).toBe("SUCCESS");
+    expect(res.ipAddress).toBe("192.0.2.42");
+
+    const ip2 = await ctrl.rebootAndAwaitIp(500);
+    expect(ip2).toBe("192.0.2.42");
+
+    // Verify clean timeout behavior when device does not emit an IP or reply
+    const silentPort: WebHidPortLike = {
+      open: async () => undefined,
+      close: async () => undefined,
+      sendReport: async () => undefined,
+      onInputReport: () => undefined,
+    };
+    const silentCtrl = new DLightWebHidController(silentPort);
+    await expect(
+      silentCtrl.request(OPCODE_GET_STATE, new Uint8Array(), OPCODE_GET_STATE, true, undefined, 25),
+    ).rejects.toThrow(/Timed out/);
+    expect(await silentCtrl.rebootAndAwaitIp(25)).toBeNull();
+  });
+
   it("enforces fail-closed 4 MiB backup-before-flash and lossless restore in WebSerial workflow", async () => {
     const stockFlash = new Uint8Array(EXPECTED_FLASH_SIZE_BYTES).fill(0x5a);
     const writes: Array<{ offset: number; length: number }> = [];

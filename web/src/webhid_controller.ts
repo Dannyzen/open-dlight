@@ -46,6 +46,25 @@ interface PendingWaiter {
   readonly matchSeq: boolean;
   readonly predicate?: (frame: DLightFrame) => boolean;
   readonly resolve: (frame: DLightFrame) => void;
+  readonly timer: ReturnType<typeof setTimeout>;
+}
+
+const IPV4_LOG_RE =
+  /(?:Connected with IP Address:|IP:)\s*(\d{1,3}(?:\.\d{1,3}){3})/;
+
+export function parseIpFromEsp32Log(text: string): string | null {
+  const match = IPV4_LOG_RE.exec(text);
+  const ip = match?.[1] ?? null;
+  if (!ip || ip === "0.0.0.0") return null;
+  return ip;
+}
+
+function tryDecodeLogText(payload: Uint8Array): string | null {
+  try {
+    return decodeUsbJsonOrLog(payload);
+  } catch {
+    return null;
+  }
 }
 
 export class DLightWebHidController {
@@ -65,8 +84,10 @@ export class DLightWebHidController {
         if (frame.opcode === OPCODE_EVENT_STATE) {
           for (const cb of this.touchListeners) cb(frame);
         } else if (frame.opcode === OPCODE_JSON_OR_LOG && frame.payload.length >= 2) {
-          const text = decodeUsbJsonOrLog(frame.payload);
-          for (const cb of this.logListeners) cb(text);
+          const text = tryDecodeLogText(frame.payload);
+          if (text !== null) {
+            for (const cb of this.logListeners) cb(text);
+          }
         }
         const idx = this.waiters.findIndex(
           (w) =>
@@ -76,7 +97,10 @@ export class DLightWebHidController {
         );
         if (idx >= 0) {
           const matched = this.waiters.splice(idx, 1)[0];
-          matched?.resolve(frame);
+          if (matched) {
+            clearTimeout(matched.timer);
+            matched.resolve(frame);
+          }
         }
       }
     });
@@ -94,8 +118,12 @@ export class DLightWebHidController {
     this.touchListeners.push(cb);
   }
 
-  public onEsp32Log(cb: (text: string) => void): void {
+  public onEsp32Log(cb: (text: string) => void): () => void {
     this.logListeners.push(cb);
+    return () => {
+      const idx = this.logListeners.indexOf(cb);
+      if (idx >= 0) this.logListeners.splice(idx, 1);
+    };
   }
 
   public async request(
@@ -104,17 +132,30 @@ export class DLightWebHidController {
     expectOpcode: number = opcode,
     matchSeq = true,
     predicate?: (frame: DLightFrame) => boolean,
+    timeoutMs = 4000,
   ): Promise<DLightFrame> {
     const sentSeq = this.seq & 0xff;
     this.seq = (this.seq + 1) & 0xff;
     const frame = buildFrame(opcode, payload, sentSeq);
 
-    const responsePromise = new Promise<DLightFrame>((resolve) => {
-      this.waiters.push(
-        predicate
-          ? { expectOpcode, sentSeq, matchSeq, predicate, resolve }
-          : { expectOpcode, sentSeq, matchSeq, resolve },
-      );
+    const responsePromise = new Promise<DLightFrame>((resolve, reject) => {
+      const waiter: PendingWaiter = {
+        expectOpcode,
+        sentSeq,
+        matchSeq,
+        ...(predicate ? { predicate } : {}),
+        resolve,
+        timer: setTimeout(() => {
+          const idx = this.waiters.indexOf(waiter);
+          if (idx >= 0) this.waiters.splice(idx, 1);
+          reject(
+            new Error(
+              `Timed out waiting for USB response 0x${expectOpcode.toString(16)}`,
+            ),
+          );
+        }, timeoutMs),
+      };
+      this.waiters.push(waiter);
     });
 
     for (const r of packHidOutputReports(frame)) {
@@ -155,10 +196,14 @@ export class DLightWebHidController {
       OPCODE_JSON_OR_LOG,
       false,
       (f) => {
-        const text = decodeUsbJsonOrLog(f.payload);
-        if (!text.includes('"status"')) return false;
-        const parsed = JSON.parse(text) as Record<string, unknown>;
-        return parsed["commandId"] === commandId;
+        const text = tryDecodeLogText(f.payload);
+        if (text === null || !text.includes('"status"')) return false;
+        try {
+          const parsed = JSON.parse(text) as Record<string, unknown>;
+          return parsed["commandId"] === commandId;
+        } catch {
+          return false;
+        }
       },
     );
     return JSON.parse(decodeUsbJsonOrLog(replyFrame.payload)) as Record<string, unknown>;
@@ -173,6 +218,35 @@ export class DLightWebHidController {
     password: string,
   ): Promise<Record<string, unknown>> {
     return this.sendEsp32Json("SSID_CONNECT", { ssid, password });
+  }
+
+  /**
+   * Sends `SSID_CONNECT` (0x0741) to write NVS credentials, then reboots the
+   * ESP32 via `0x0752` (`esp_restart()`) because stock `Google_Lamp` (`v3.0.4`)
+   * logs `"sta mode already"` without emitting a new `IP_EVENT_STA_GOT_IP` log
+   * unless rebooted. Resolves once `"Connected with IP Address: <ip>"` arrives.
+   */
+  public async provisionWifiAndAwaitIp(
+    ssid: string,
+    password: string,
+    ipTimeoutMs = 12000,
+  ): Promise<{ status: string; ipAddress: string | null }> {
+    let earlyIp: string | null = null;
+    const unsubEarly = this.onEsp32Log((line) => {
+      const found = parseIpFromEsp32Log(line);
+      if (found) earlyIp = found;
+    });
+    try {
+      const ack = await this.provisionWifiOverUsb(ssid, password);
+      const status = String(ack["status"] ?? "SUCCESS");
+      if (earlyIp) {
+        return { status, ipAddress: earlyIp };
+      }
+      const ipAddress = await this.rebootAndAwaitIp(ipTimeoutMs);
+      return { status, ipAddress };
+    } finally {
+      unsubEarly();
+    }
   }
 
   public async triggerUsbOtaUpdate(
@@ -193,6 +267,27 @@ export class DLightWebHidController {
       assertSafeHidOutputReportId(r.reportId);
       await this.port.sendReport(r.reportId, r.payload);
     }
+  }
+
+  public async rebootAndAwaitIp(ipTimeoutMs = 12000): Promise<string | null> {
+    let unsub: (() => void) | null = null;
+    const ipPromise = new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        unsub?.();
+        resolve(null);
+      }, ipTimeoutMs);
+      unsub = this.onEsp32Log((line) => {
+        const ip = parseIpFromEsp32Log(line);
+        if (ip) {
+          clearTimeout(timer);
+          unsub?.();
+          resolve(ip);
+        }
+      });
+    });
+
+    await this.rebootEsp32OverUsb();
+    return ipPromise;
   }
 
   public async getState(): Promise<DLightFrame> {
