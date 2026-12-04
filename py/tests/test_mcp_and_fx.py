@@ -80,6 +80,8 @@ def test_mcp_stdio_jsonrpc_lifecycle_usb_driver_redacts_secrets() -> None:
         {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}},
         {"jsonrpc": "2.0", "method": "notifications/initialized"},
         {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+        {"jsonrpc": "2.0", "id": 21, "method": "resources/list"},
+        {"jsonrpc": "2.0", "id": 22, "method": "prompts/list"},
         {"jsonrpc": "2.0", "id": 3, "method": "tools/list"},
         {
             "jsonrpc": "2.0",
@@ -129,6 +131,20 @@ def test_mcp_stdio_jsonrpc_lifecycle_usb_driver_redacts_secrets() -> None:
             "method": "tools/call",
             "params": {"name": "nonexistent_tool", "arguments": {}},
         },
+        {
+            "jsonrpc": "2.0",
+            "id": 91,
+            "method": "tools/call",
+            "params": {
+                "name": "dlight_roll_spectrum",
+                "arguments": {
+                    "start_kelvin": 2600,
+                    "end_kelvin": 5000,
+                    "duration_s": 0.03,
+                    "pendulum": False,
+                },
+            },
+        },
         {"jsonrpc": "2.0", "id": 10, "method": "unknown/method"},
     ]
     in_stream = io.StringIO("\n".join(json.dumps(r) for r in requests) + "\n\n")
@@ -138,36 +154,42 @@ def test_mcp_stdio_jsonrpc_lifecycle_usb_driver_redacts_secrets() -> None:
     raw_out = out_stream.getvalue()
     assert "SECRET_LOCAL_TOKEN" not in raw_out
     lines = [json.loads(line) for line in raw_out.strip().splitlines()]
-    assert len(lines) == 10
+    assert len(lines) == 13
+    by_id = {m["id"]: m for m in lines}
 
-    assert lines[0]["result"]["serverInfo"]["name"] == "open-dlight"
-    assert lines[1]["result"] == {}
-    tool_names = {t["name"] for t in lines[2]["result"]["tools"]}
+    assert by_id[1]["result"]["serverInfo"]["name"] == "open-dlight"
+    assert by_id[2]["result"] == {}
+    assert by_id[21]["result"] == {"resources": []}
+    assert by_id[22]["result"] == {"prompts": []}
+    tool_names = {t["name"] for t in by_id[3]["result"]["tools"]}
     assert tool_names == {
         "dlight_get_status",
         "dlight_set_light",
         "dlight_signal_agent_event",
+        "dlight_roll_spectrum",
     }
 
     # Off-safe staging on id=5 left `on == False`!
-    set_payload = json.loads(lines[4]["result"]["content"][0]["text"])
+    set_payload = json.loads(by_id[5]["result"]["content"][0]["text"])
     assert set_payload["on"] is False
     assert set_payload["brightness_pct"] == 65
 
     # Finite `task_complete_cool_chime` on id=6 ran and restored off-safe state!
-    sig_payload = json.loads(lines[5]["result"]["content"][0]["text"])
+    sig_payload = json.loads(by_id[6]["result"]["content"][0]["text"])
     assert sig_payload["event"] == "task_complete_cool_chime"
     assert sig_payload["restored_state"]["on"] is False
 
     # Steady `focus_daylight_5200k` on id=7 turned lamp ON at 5200K
-    focus_payload = json.loads(lines[6]["result"]["content"][0]["text"])
+    focus_payload = json.loads(by_id[7]["result"]["content"][0]["text"])
     assert focus_payload["on"] is True
     assert focus_payload["color_temp_kelvin"] == 5200
 
     # Out-of-range brightness & unknown tool return `isError: True`
-    assert lines[7]["result"]["isError"] is True
-    assert lines[8]["result"]["isError"] is True
-    assert lines[9]["error"]["code"] == -32601
+    assert by_id[8]["result"]["isError"] is True
+    assert by_id[9]["result"]["isError"] is True
+    roll_payload = json.loads(by_id[91]["result"]["content"][0]["text"])
+    assert roll_payload["pendulum"] is False
+    assert by_id[10]["error"]["code"] == -32601
 
     # Continuous preset (`cycles == 0` default) on USB executes bounded 2 cycles & unknown raises
     res_cont = driver.signal_event("thinking_warm_breathe")
@@ -255,6 +277,25 @@ def test_standalone_http_driver_and_cli_fx_subcommand(
         out = capsys.readouterr().out
         assert "Triggered needs_approval_amber_pulse" in out
 
+        assert (
+            cli_main(
+                [
+                    "roll",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(port),
+                    "--duration",
+                    "0.04",
+                    "--steps",
+                    "4",
+                ]
+            )
+            == 0
+        )
+        assert "Completed spectrum roll" in capsys.readouterr().out
+        assert drv.roll_spectrum(duration_s=0.04, pendulum=False)["pendulum"] is False
+
         # Also test `open-dlight mcp --host ...` via monkeypatched stdin
         monkeypatch.setattr(
             "sys.stdin",
@@ -277,3 +318,23 @@ def test_cli_fx_usb_path(capsys: pytest.CaptureFixture[str]) -> None:
     assert rc == 0
     parsed = json.loads(capsys.readouterr().out)
     assert parsed["event"] == "needs_approval_amber_pulse"
+
+    # Verify USB roll_spectrum + MCP resources/list & prompts/list + dlight_roll_spectrum tool call
+    rc_roll = cli_main(
+        [
+            "roll",
+            "--start-kelvin",
+            "2600",
+            "--end-kelvin",
+            "6000",
+            "--duration",
+            "0.05",
+            "--steps",
+            "4",
+            "--json",
+        ],
+        hid_backend=mock,
+    )
+    assert rc_roll == 0
+    roll_out = json.loads(capsys.readouterr().out)
+    assert roll_out["frames_sent"] >= 4

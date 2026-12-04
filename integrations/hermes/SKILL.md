@@ -33,6 +33,7 @@ Add `open-dlight mcp` to Antigravity, Gemini CLI, Claude Desktop, Cursor, or Her
 ### Exposed MCP Tools
 - `dlight_get_status` — Reads power, brightness (`0..100%`), Kelvin (`2600..6000K`), and active waveform (secrets redacted).
 - `dlight_set_light` — Off-safe control of `on`, `brightness_pct` (`0..100`), and `kelvin` (`2600..6000`).
+- `dlight_roll_spectrum` — Smoothly crossfades (`pendulum=true` `start -> end -> start` or one-way `start -> end`) across any `2600K..6000K` color-temperature and brightness curve over `duration_s` and `cycles`.
 - `dlight_signal_agent_event` — Triggers semantic agent cues:
   - `thinking_warm_breathe` (`2900K` calm study pulse while researching/building)
   - `needs_approval_amber_pulse` (`2600K` warm two-tap when blocked on human approval)

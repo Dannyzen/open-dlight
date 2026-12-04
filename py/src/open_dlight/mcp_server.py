@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import math
 import time
 from dataclasses import dataclass
 from typing import IO, Any, Protocol
@@ -131,6 +132,19 @@ class AgentLampDriver(Protocol):
 
     def signal_event(self, event: str, *, cycles: int | None = None) -> dict[str, Any]: ...
 
+    def roll_spectrum(
+        self,
+        *,
+        start_kelvin: int = 2600,
+        end_kelvin: int = 6000,
+        start_brightness_pct: int = 65,
+        end_brightness_pct: int = 90,
+        duration_s: float = 6.0,
+        cycles: int = 1,
+        pendulum: bool = True,
+        steps: int | None = None,
+    ) -> dict[str, Any]: ...
+
 
 class StandaloneHttpLampDriver:
     """Drives standalone `open_dlight_ged7` firmware (`ota_1`) over HTTP `:3380`."""
@@ -206,6 +220,70 @@ class StandaloneHttpLampDriver:
                 },
             )
         return {"event": event, "transport": "standalone_http", "device_state": resp}
+
+    def roll_spectrum(
+        self,
+        *,
+        start_kelvin: int = 2600,
+        end_kelvin: int = 6000,
+        start_brightness_pct: int = 65,
+        end_brightness_pct: int = 90,
+        duration_s: float = 6.0,
+        cycles: int = 1,
+        pendulum: bool = True,
+        steps: int | None = None,
+    ) -> dict[str, Any]:
+        _ = kelvin_to_slider(int(start_kelvin))
+        _ = kelvin_to_slider(int(end_kelvin))
+        sb = max(1, _validate_brightness(int(start_brightness_pct)))
+        eb = max(1, _validate_brightness(int(end_brightness_pct)))
+        dur = max(0.02, min(120.0, float(duration_s)))
+        cyc = max(1, min(20, int(cycles)))
+        total_steps = (
+            max(2, int(steps)) if steps is not None else max(8, min(600, round(dur * 22.0)))
+        )
+        dt = dur / total_steps
+
+        conn = http.client.HTTPConnection(self._host, self._port, timeout=self._timeout_s)
+        last_resp: dict[str, Any] = {}
+        frames_sent = 0
+        try:
+            for i in range(total_steps + 1):
+                u = (i / total_steps) * cyc
+                frac = u - math.floor(u) if i < total_steps else (0.0 if pendulum else 1.0)
+                phase = (
+                    (1.0 - math.cos(2.0 * math.pi * frac)) / 2.0
+                    if pendulum
+                    else (3.0 * frac * frac - 2.0 * frac * frac * frac)
+                )
+                k = round(start_kelvin + (end_kelvin - start_kelvin) * phase)
+                b = round(sb + (eb - sb) * phase)
+                raw_body = json.dumps(
+                    {"on": True, "brightness_pct": b, "color_temp_kelvin": k},
+                    separators=(",", ":"),
+                ).encode("utf-8")
+                conn.request(
+                    "POST",
+                    "/api/state",
+                    body=raw_body,
+                    headers={"Content-Type": "application/json", "Connection": "keep-alive"},
+                )
+                r = conn.getresponse()
+                last_resp = json.loads(r.read().decode("utf-8"))
+                frames_sent += 1
+                if i < total_steps and dt > 0:
+                    time.sleep(dt)
+        finally:
+            conn.close()
+
+        return {
+            "transport": "standalone_http",
+            "frames_sent": frames_sent,
+            "start_kelvin": start_kelvin,
+            "end_kelvin": end_kelvin,
+            "pendulum": pendulum,
+            "final_state": last_resp,
+        }
 
 
 class UsbHidLampDriver:
@@ -314,6 +392,60 @@ class UsbHidLampDriver:
                 },
             }
 
+    def roll_spectrum(
+        self,
+        *,
+        start_kelvin: int = 2600,
+        end_kelvin: int = 6000,
+        start_brightness_pct: int = 65,
+        end_brightness_pct: int = 90,
+        duration_s: float = 6.0,
+        cycles: int = 1,
+        pendulum: bool = True,
+        steps: int | None = None,
+    ) -> dict[str, Any]:
+        _ = kelvin_to_slider(int(start_kelvin))
+        _ = kelvin_to_slider(int(end_kelvin))
+        sb = max(1, _validate_brightness(int(start_brightness_pct)))
+        eb = max(1, _validate_brightness(int(end_brightness_pct)))
+        dur = max(0.02, min(120.0, float(duration_s)))
+        cyc = max(1, min(20, int(cycles)))
+        total_steps = max(2, int(steps)) if steps is not None else max(4, min(120, round(dur * 8)))
+        dt = dur / total_steps
+        frames_sent = 0
+
+        with self._backend as active:
+            client = DLightUsbClient(active)
+            last_k = start_kelvin
+            last_b = sb
+            for i in range(total_steps + 1):
+                u = (i / total_steps) * cyc
+                frac = u - math.floor(u) if i < total_steps else (0.0 if pendulum else 1.0)
+                phase = (
+                    (1.0 - math.cos(2.0 * math.pi * frac)) / 2.0
+                    if pendulum
+                    else (3.0 * frac * frac - 2.0 * frac * frac * frac)
+                )
+                last_k = round(start_kelvin + (end_kelvin - start_kelvin) * phase)
+                last_b = round(sb + (eb - sb) * phase)
+                client.set_state(
+                    power=True,
+                    brightness=last_b,
+                    color_temp_raw=kelvin_to_slider(last_k),
+                )
+                frames_sent += 1
+                if i < total_steps and dt > 0:
+                    time.sleep(dt)
+
+        return {
+            "transport": "usb_hid_0x55aa",
+            "frames_sent": frames_sent,
+            "start_kelvin": start_kelvin,
+            "end_kelvin": end_kelvin,
+            "pendulum": pendulum,
+            "final_state": {"on": True, "brightness_pct": last_b, "color_temp_kelvin": last_k},
+        }
+
 
 MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
     {
@@ -375,6 +507,29 @@ MCP_TOOLS_SCHEMA: list[dict[str, Any]] = [
             "additionalProperties": False,
         },
     },
+    {
+        "name": "dlight_roll_spectrum",
+        "description": (
+            "Smoothly crossfade ('roll') the lamp across any tunable-white color temperature "
+            "range (2600K Golden Amber .. 6000K Crisp Daylight) and brightness curve."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "start_kelvin": {"type": "integer", "minimum": MIN_KELVIN, "maximum": MAX_KELVIN},
+                "end_kelvin": {"type": "integer", "minimum": MIN_KELVIN, "maximum": MAX_KELVIN},
+                "start_brightness_pct": {"type": "integer", "minimum": 1, "maximum": 100},
+                "end_brightness_pct": {"type": "integer", "minimum": 1, "maximum": 100},
+                "duration_s": {"type": "number", "minimum": 0.1, "maximum": 120.0},
+                "cycles": {"type": "integer", "minimum": 1, "maximum": 20},
+                "pendulum": {
+                    "type": "boolean",
+                    "description": "True to roll start->end->start; false for one-way start->end.",
+                },
+            },
+            "additionalProperties": False,
+        },
+    },
 ]
 
 
@@ -392,18 +547,26 @@ class McpStdioServer:
             return None
 
         if method == "initialize":
+            params = msg.get("params") or {}
+            proto_ver = str(params.get("protocolVersion") or "2024-11-05")
             return {
                 "jsonrpc": "2.0",
                 "id": msg_id,
                 "result": {
-                    "protocolVersion": "2024-11-05",
-                    "capabilities": {"tools": {}},
+                    "protocolVersion": proto_ver,
+                    "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
                     "serverInfo": {"name": "open-dlight", "version": "0.2.0"},
                 },
             }
 
         if method == "ping":
             return {"jsonrpc": "2.0", "id": msg_id, "result": {}}
+
+        if method == "resources/list":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"resources": []}}
+
+        if method == "prompts/list":
+            return {"jsonrpc": "2.0", "id": msg_id, "result": {"prompts": []}}
 
         if method == "tools/list":
             return {"jsonrpc": "2.0", "id": msg_id, "result": {"tools": MCP_TOOLS_SCHEMA}}
@@ -425,6 +588,16 @@ class McpStdioServer:
                     payload = self._driver.signal_event(
                         str(args.get("event", "")),
                         cycles=args.get("cycles"),
+                    )
+                elif tool_name == "dlight_roll_spectrum":
+                    payload = self._driver.roll_spectrum(
+                        start_kelvin=int(args.get("start_kelvin", 2600)),
+                        end_kelvin=int(args.get("end_kelvin", 6000)),
+                        start_brightness_pct=int(args.get("start_brightness_pct", 65)),
+                        end_brightness_pct=int(args.get("end_brightness_pct", 90)),
+                        duration_s=float(args.get("duration_s", 6.0)),
+                        cycles=int(args.get("cycles", 1)),
+                        pendulum=bool(args.get("pendulum", True)),
                     )
                 else:
                     raise ValueError(f"Unknown MCP tool: {tool_name!r}")

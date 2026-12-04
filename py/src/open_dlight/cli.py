@@ -234,6 +234,22 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_mcp.add_argument("--port", type=int, default=3380)
 
+    p_roll = sub.add_parser(
+        "roll",
+        help="Smoothly crossfade ('roll') between two color temperatures (2600K..6000K).",
+    )
+    p_roll.add_argument("--host", default=None, help="Standalone Pigweed lamp IP.")
+    p_roll.add_argument("--port", type=int, default=3380)
+    p_roll.add_argument("--start-kelvin", type=int, default=2600)
+    p_roll.add_argument("--end-kelvin", type=int, default=6000)
+    p_roll.add_argument("--start-bright", type=int, default=65)
+    p_roll.add_argument("--end-bright", type=int, default=90)
+    p_roll.add_argument("--duration", type=float, default=6.0)
+    p_roll.add_argument("--cycles", type=int, default=1)
+    p_roll.add_argument("--one-way", action="store_true", help="Glide start->end without return.")
+    p_roll.add_argument("--steps", type=int, default=None)
+    p_roll.add_argument("--json", action="store_true")
+
     return parser
 
 
@@ -291,7 +307,7 @@ def main(
     backend: HIDBackend = hid_backend if hid_backend is not None else MacIOKitHIDBackend()
     use_color = sys.stdout.isatty() and not getattr(args, "json", False)
 
-    if cmd_name in ("fx", "mcp"):
+    if cmd_name in ("fx", "mcp", "roll"):
         driver: AgentLampDriver = (
             StandaloneHttpLampDriver(str(args.host), port=int(args.port))
             if args.host
@@ -302,6 +318,22 @@ def main(
         )
         if cmd_name == "mcp":
             McpStdioServer(driver).serve_streams(sys.stdin, sys.stdout)
+            return 0
+        if cmd_name == "roll":
+            res_roll = driver.roll_spectrum(
+                start_kelvin=int(args.start_kelvin),
+                end_kelvin=int(args.end_kelvin),
+                start_brightness_pct=int(args.start_bright),
+                end_brightness_pct=int(args.end_bright),
+                duration_s=float(args.duration),
+                cycles=int(args.cycles),
+                pendulum=not bool(args.one_way),
+                steps=args.steps,
+            )
+            if args.json:
+                print(json.dumps(res_roll, indent=2))
+            else:
+                print(f"Completed spectrum roll: {json.dumps(res_roll)}")
             return 0
         res_fx = driver.signal_event(str(args.event), cycles=args.cycles)
         if args.json:
