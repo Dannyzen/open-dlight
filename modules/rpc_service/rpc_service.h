@@ -174,6 +174,39 @@ class TouchGestureTracker {
   TouchGesture last_gesture_ = TouchGesture::kNone;
 };
 
+struct Wtc401TouchOutput {
+  bool has_update = false;
+  bool toggle_power = false;
+  bool brightness_slid = false;
+  bool needs_reinit = false;
+  bool on = false;
+  uint8_t slider_0_100 = 0U;
+  uint8_t brightness_pct = 0U;
+};
+
+// Pure deterministic decoder for the dual Wincom WTC401 SPI capacitive touch
+// controllers on GED7 hw_rev 1.2 (`CS0/INT0` = Power Key + Brightness Slider;
+// `CS1/INT1` = Color-Temperature Slider).
+class Wtc401TouchDecoder {
+ public:
+  Wtc401TouchOutput Step(uint32_t dt_ms,
+                         bool int0_low,
+                         uint8_t spi0_byte,
+                         bool int1_low,
+                         uint8_t spi1_byte,
+                         const lighting::ComputedState& cur) noexcept;
+
+ private:
+  bool power_key_latched_ = false;
+  uint32_t release_clear_ms_ = 0U;
+  uint32_t idle_spi_ms_ = 0U;
+  uint32_t power_cooldown_ms_ = 0U;
+  uint32_t int_stuck_ms_ = 0U;
+  uint32_t periodic_reinit_ms_ = 0U;
+  uint8_t last_raw0_ = 0xFFU;
+  uint8_t last_raw1_ = 0xFFU;
+};
+
 struct PresenceConfig {
   bool enabled = false;
   int8_t rssi_threshold_dbm = -68;

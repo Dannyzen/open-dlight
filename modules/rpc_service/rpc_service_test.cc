@@ -305,6 +305,101 @@ TEST(RpcServiceTest, TouchGestureTrackerAndPresenceAutoWakeStateMachine) {
             PresenceAction::kWakeSunrise);
 }
 
+TEST(RpcServiceTest, Wtc401TouchDecoderPowerOffAndSliderIsolation) {
+  struct NullSink final : MegawinTxSink {
+    bool SendMegawinFrame(std::span<const uint8_t>) noexcept override {
+      return true;
+    }
+  } sink;
+  DLightCoordinator coord(&sink);
+  Wtc401TouchDecoder wtc;
+
+  // 1. Lamp starts OFF. Touching sliders (or 0x00 / 0xFF SPI noise) while OFF
+  // must NOT accidentally turn the lamp ON (matches stock Google v3.0.4).
+  EXPECT_FALSE(coord.state().on);
+  EXPECT_FALSE(wtc.Step(25, true, 0x00, false, 0xFF, coord.state()).has_update);
+  EXPECT_FALSE(wtc.Step(25, true, 0xFF, false, 0xFF, coord.state()).has_update);
+  EXPECT_FALSE(wtc.Step(25, true, 26, false, 0xFF, coord.state()).has_update);
+  EXPECT_FALSE(wtc.Step(25, false, 0xFF, true, 20, coord.state()).has_update);
+  (void)wtc.Step(50, false, 0xFF, false, 0xFF, coord.state());
+
+  // 2. Tap Power Button (0x81 on CS0 while INT0==0) -> turns ON immediately!
+  const auto on_tap = wtc.Step(25, true, 0x81, false, 0xFF, coord.state());
+  EXPECT_TRUE(on_tap.has_update);
+  EXPECT_TRUE(on_tap.toggle_power);
+  EXPECT_TRUE(on_tap.on);
+  (void)coord.NotifyLocalTouchState(
+      on_tap.on, on_tap.slider_0_100, on_tap.brightness_pct);
+  EXPECT_TRUE(coord.state().on);
+
+  // Holding finger down on 0x81 must NOT re-toggle!
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_FALSE(wtc.Step(25, true, 0x81, false, 0xFF, coord.state()).has_update);
+  }
+  // Finger lifts -> WTC401 deasserts INT0 high (int0_low=false) WITHOUT ever
+  // sending 0xFF while INT0 was low! Wait past release + 300ms cooldown.
+  for (int i = 0; i < 14; ++i) {
+    EXPECT_FALSE(
+        wtc.Step(25, false, 0xFF, false, 0xFF, coord.state()).has_update);
+  }
+  EXPECT_TRUE(coord.state().on);
+
+  // 3. While ON, brightness slider (1..52) and Kelvin slider (1..52) adjust
+  // smoothly with >=2 raw-count hysteresis and reject 0x00/0xFF.
+  EXPECT_FALSE(wtc.Step(25, true, 0x00, false, 0xFF, coord.state()).has_update);
+  const auto bri1 = wtc.Step(25, true, 44, false, 0xFF, coord.state());
+  EXPECT_TRUE(bri1.has_update);
+  EXPECT_TRUE(bri1.brightness_slid);
+  EXPECT_TRUE(bri1.on);
+  (void)coord.NotifyLocalTouchState(
+      bri1.on, bri1.slider_0_100, bri1.brightness_pct);
+  // +1 raw count jitter (45 vs 44) is filtered out by hysteresis
+  EXPECT_FALSE(wtc.Step(25, true, 45, false, 0xFF, coord.state()).has_update);
+  (void)wtc.Step(50, false, 0xFF, false, 0xFF, coord.state());
+
+  // 4. CRITICAL BUG REPRO: Lamp is ON (even running an active Candle waveform),
+  // user taps Power Button (grazing slider 50 on frame 1, hitting 0x81 on
+  // frame 2, and grazing slider 50 again while lifting on frame 3, then INT0
+  // goes high). Lamp MUST turn OFF and STAY OFF!
+  (void)coord.StartWaveformFromHost(
+      lighting::WaveformKind::kCandle, 2700, 75, 1800, 0);
+  EXPECT_TRUE(coord.state().on);
+
+  const auto approach = wtc.Step(25, true, 50, false, 0xFF, coord.state());
+  if (approach.has_update) {
+    (void)coord.NotifyLocalTouchState(
+        approach.on, approach.slider_0_100, approach.brightness_pct);
+  }
+  EXPECT_TRUE(coord.state().on);
+
+  const auto off_tap = wtc.Step(25, true, 0x81, false, 0xFF, coord.state());
+  EXPECT_TRUE(off_tap.has_update);
+  EXPECT_TRUE(off_tap.toggle_power);
+  EXPECT_FALSE(off_tap.on);
+  (void)coord.NotifyLocalTouchState(
+      off_tap.on, off_tap.slider_0_100, off_tap.brightness_pct);
+  EXPECT_FALSE(coord.state().on);
+  EXPECT_EQ(coord.state().active_waveform, lighting::WaveformKind::kNone);
+
+  // Grazing slider 50 during release or right after turning OFF must NOT wake!
+  EXPECT_FALSE(wtc.Step(25, true, 50, false, 0xFF, coord.state()).has_update);
+  for (int i = 0; i < 14; ++i) {
+    EXPECT_FALSE(
+        wtc.Step(25, false, 0xFF, false, 0xFF, coord.state()).has_update);
+  }
+  EXPECT_FALSE(coord.state().on);
+
+  // 5. Stuck-INT0 thermal capacitance drift (>10s) triggers WTC401 re-baseline!
+  bool saw_reinit = false;
+  for (int i = 0; i < 410; ++i) {
+    const auto st = wtc.Step(25, true, 30, false, 0xFF, coord.state());
+    if (st.needs_reinit) {
+      saw_reinit = true;
+    }
+  }
+  EXPECT_TRUE(saw_reinit);
+}
+
 }  // namespace
 }  // namespace open_dlight::rpc
 
