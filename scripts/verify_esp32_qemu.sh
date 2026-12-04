@@ -29,9 +29,9 @@ docker run --rm \
       --flash_mode dio --flash_freq 40m --flash_size 4MB \
       0x1000 build_qemu/bootloader/bootloader.bin \
       0x8000 build_qemu/partition_table/partition-table.bin \
-      0xf000 build_qemu/ota_data_initial.bin \
+      0x16000 build_qemu/ota_data_initial.bin \
       0x20000 build_qemu/open_dlight_ged7.bin \
-      0x200000 build_qemu/open_dlight_ged7.bin
+      0x1b0000 build_qemu/open_dlight_ged7.bin
 
     qemu-system-xtensa -nographic -machine esp32 \
       -drive file=build_qemu/qemu_4mb.bin,if=mtd,format=raw \

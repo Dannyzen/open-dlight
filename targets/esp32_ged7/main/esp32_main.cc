@@ -32,6 +32,7 @@
 #endif
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #endif
 
@@ -41,9 +42,40 @@ inline constexpr uint32_t kOtaDeadmanTimeoutMs = 60000U;
 inline constexpr uint16_t kHttpControlPort = 3380U;
 inline constexpr uint32_t kExpectedFlashBytes = 4U * 1024U * 1024U;
 
+// Hardware pinout verified directly from stock `Google_Lamp` (`v3.0.4`, `app_hal.c` /
+// `hsw_touch_wtc401.c` / `hsw_touch_tk18`) via `ota_1` 4 MiB SPI flash readback.
 struct Ged7BoardPins {
-  int megawin_uart_tx_gpio = -1;  // Extracted from `/api/flash.bin` stock ota_0
-  int megawin_uart_rx_gpio = -1;  // Extracted from `/api/flash.bin` stock ota_0
+  // Megawin MG84FL54BD (`EasyPOD_UART` v1.04) 0x55AA bridge (`UART_NUM_1`, 115200 8N1)
+  int megawin_uart_num = 1;
+  int megawin_uart_baud = 115200;
+  int megawin_uart_tx_gpio = 18;
+  int megawin_uart_rx_gpio = 5;
+
+  // 20 kHz, 10-bit LEDC High-Speed Timer 0 Warm/Cool PWM + active-low gate
+  int led_cool_pwm_gpio = 32;  // LEDC_CHANNEL_0 (6000K Cool White)
+  int led_warm_pwm_gpio = 33;  // LEDC_CHANNEL_1 (2600K Warm White)
+  int led_driver_gate_gpio = 15;
+  uint32_t led_pwm_freq_hz = 20000U;
+
+  // Pinhole Reset/DFU button & indicator GPIOs
+  int pinhole_reset_btn_gpio = 13;  // Active-low (100ms DFU / 3000ms Factory Reset)
+  int status_led_inv_gpio = 23;
+  int status_led_gpio = 2;
+
+  // Hardware revision strapping inputs (0x0 = Rev 1.2, 0x3 = Rev 1.3)
+  int hw_rev_bit3_gpio = 4;
+  int hw_rev_bit2_gpio = 19;
+  int hw_rev_bit1_gpio = 21;
+  int hw_rev_bit0_gpio = 22;
+
+  // Dual WTC401 SPI touch (Rev 1.2, SPI2_HOST Mode 3 @ 1 MHz) / TK18 I2C (Rev 1.3)
+  int touch_spi_mosi_or_i2c_scl_gpio = 27;
+  int touch_spi_miso_or_i2c_sda_gpio = 14;
+  int touch_spi_sclk_gpio = 12;
+  int touch_wtc0_cs_gpio = 26;
+  int touch_wtc1_cs_or_tk18_int_gpio = 25;
+  int touch_wtc0_int_gpio = 34;
+  int touch_wtc1_int_gpio = 35;
 };
 
 #ifdef ESP_PLATFORM
@@ -237,8 +269,67 @@ void StartControlHttpServer() {
 }
 
 #ifndef CONFIG_ETH_USE_OPENETH
+bool ContainsAsciiCaseInsensitive(const char* haystack, const char* needle) {
+  for (size_t i = 0; haystack[i] != '\0'; ++i) {
+    size_t j = 0;
+    while (needle[j] != '\0' && haystack[i + j] != '\0') {
+      const char hc = (haystack[i + j] >= 'A' && haystack[i + j] <= 'Z')
+                          ? static_cast<char>(haystack[i + j] + 32)
+                          : haystack[i + j];
+      if (hc != needle[j]) break;
+      ++j;
+    }
+    if (needle[j] == '\0') return true;
+  }
+  return false;
+}
+
+void TryLoadCustomNvsWifiCredentials(wifi_config_t* sta_cfg) {
+  nvs_iterator_t it = nullptr;
+  if (nvs_entry_find("nvs", nullptr, NVS_TYPE_STR, &it) != ESP_OK) {
+    return;
+  }
+  char found_ssid[33]{};
+  char found_pass[65]{};
+  while (it != nullptr) {
+    nvs_entry_info_t info{};
+    if (nvs_entry_info(it, &info) == ESP_OK) {
+      nvs_handle_t h = 0;
+      if (nvs_open(info.namespace_name, NVS_READONLY, &h) == ESP_OK) {
+        if (found_ssid[0] == '\0' &&
+            ContainsAsciiCaseInsensitive(info.key, "ssid")) {
+          size_t len = sizeof(found_ssid);
+          (void)nvs_get_str(h, info.key, found_ssid, &len);
+        } else if (found_pass[0] == '\0' &&
+                   (ContainsAsciiCaseInsensitive(info.key, "pass") ||
+                    ContainsAsciiCaseInsensitive(info.key, "pwd") ||
+                    ContainsAsciiCaseInsensitive(info.key, "psk"))) {
+          size_t len = sizeof(found_pass);
+          (void)nvs_get_str(h, info.key, found_pass, &len);
+        }
+        nvs_close(h);
+      }
+    }
+    if (nvs_entry_next(&it) != ESP_OK) {
+      break;
+    }
+  }
+  if (it != nullptr) {
+    nvs_release_iterator(it);
+  }
+  if (found_ssid[0] != '\0') {
+    std::strncpy(reinterpret_cast<char*>(sta_cfg->sta.ssid),
+                 found_ssid,
+                 sizeof(sta_cfg->sta.ssid) - 1);
+    std::strncpy(reinterpret_cast<char*>(sta_cfg->sta.password),
+                 found_pass,
+                 sizeof(sta_cfg->sta.password) - 1);
+  }
+}
+
 void InitReuseNvsWifiStation() {
-  // Never erase NVS: preserve factory calibration & existing Wi-Fi credentials.
+  // Never erase or mutate NVS: load existing Wi-Fi config, then switch esp_wifi
+  // storage to RAM so stock `nvs` stays 100% byte-for-byte untouched!
   (void)nvs_flash_init();
   (void)esp_netif_init();
   (void)esp_event_loop_create_default();
@@ -249,6 +340,16 @@ void InitReuseNvsWifiStation() {
   (void)esp_event_handler_instance_register(
       WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiEventHandler, nullptr, nullptr);
   (void)esp_wifi_set_mode(WIFI_MODE_STA);
+
+  wifi_config_t sta_cfg{};
+  (void)esp_wifi_get_config(WIFI_IF_STA, &sta_cfg);
+  (void)esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  if (sta_cfg.sta.ssid[0] == '\0') {
+    TryLoadCustomNvsWifiCredentials(&sta_cfg);
+    if (sta_cfg.sta.ssid[0] != '\0') {
+      (void)esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
+    }
+  }
   (void)esp_wifi_start();
 }
 #else
