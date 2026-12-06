@@ -712,7 +712,7 @@ wheels = [
 
 [[package]]
 name = "open-dlight"
-version = "0.5.1"
+version = "0.5.2"
 source = { editable = "." }
 dependencies = [
     { name = "tzdata", marker = "sys_platform == 'win32'" },

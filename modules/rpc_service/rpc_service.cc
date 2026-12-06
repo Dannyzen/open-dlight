@@ -776,11 +776,32 @@ Wtc401TouchOutput Wtc401TouchDecoder::Step(
         (power_cooldown_ms_ > dt_ms) ? (power_cooldown_ms_ - dt_ms) : 0U;
   }
 
+  // Evaluate CS0 power-key press BEFORE any stuck-INT watchdog check so an
+  // intentional power tap is never swallowed even if CS1/INT1 is noisy.
+  if (int0_low && spi0_byte >= 0x80U && spi0_byte <= 0xBFU) {
+    release_clear_ms_ = 0U;
+    idle_spi_ms_ = 0U;
+    if (!power_key_latched_ && power_cooldown_ms_ == 0U) {
+      power_key_latched_ = true;
+      power_cooldown_ms_ = 300U;
+      int_stuck_ms_ = 0U;
+      last_raw0_ = 0xFFU;
+      out.has_update = true;
+      out.toggle_power = true;
+      out.on = !cur.on;
+      if (out.on && out.brightness_pct == 0U) {
+        out.brightness_pct = 50U;
+      }
+      return out;
+    }
+  }
+
+  // Only re-baseline WTC401 if INT0 or INT1 stays asserted continuously for
+  // >= 10 seconds (thermal capacitance drift); never tear down SPI on idle.
   if (int0_low || int1_low) {
     int_stuck_ms_ += dt_ms;
     if (int_stuck_ms_ >= 10000U) {
       int_stuck_ms_ = 0U;
-      periodic_reinit_ms_ = 0U;
       power_key_latched_ = false;
       release_clear_ms_ = 0U;
       idle_spi_ms_ = 0U;
@@ -791,29 +812,12 @@ Wtc401TouchOutput Wtc401TouchDecoder::Step(
     }
   } else {
     int_stuck_ms_ = 0U;
-    periodic_reinit_ms_ += dt_ms;
-    if (periodic_reinit_ms_ >= 600000U) {
-      periodic_reinit_ms_ = 0U;
-      out.needs_reinit = true;
-    }
   }
 
   if (int0_low) {
     release_clear_ms_ = 0U;
-    if (spi0_byte >= 0x80U && spi0_byte <= 0x8FU) {
+    if (spi0_byte >= 0x80U && spi0_byte <= 0xBFU) {
       idle_spi_ms_ = 0U;
-      if (!power_key_latched_ && power_cooldown_ms_ == 0U) {
-        power_key_latched_ = true;
-        power_cooldown_ms_ = 300U;
-        last_raw0_ = 0xFFU;
-        out.has_update = true;
-        out.toggle_power = true;
-        out.on = !cur.on;
-        if (out.on && out.brightness_pct == 0U) {
-          out.brightness_pct = 50U;
-        }
-        return out;
-      }
     } else if (spi0_byte >= 1U && spi0_byte <= 63U) {
       idle_spi_ms_ = 0U;
       if (!power_key_latched_ && power_cooldown_ms_ == 0U && cur.on) {

@@ -400,6 +400,51 @@ TEST(RpcServiceTest, Wtc401TouchDecoderPowerOffAndSliderIsolation) {
   EXPECT_TRUE(saw_reinit);
 }
 
+TEST(RpcServiceTest, Wtc401TouchDecoderLongUptimeAndFastTapResilience) {
+  struct NullSink final : MegawinTxSink {
+    bool SendMegawinFrame(std::span<const uint8_t>) noexcept override {
+      return true;
+    }
+  } sink;
+  DLightCoordinator coord(&sink);
+  Wtc401TouchDecoder wtc;
+
+  // 1. Multi-hour idle uptime (e.g. > 20 minutes / 1,200,000 ms) must NEVER
+  // trigger spurious `needs_reinit` SPI bus teardowns while INT0/INT1 are idle.
+  for (int i = 0; i < 1200; ++i) {
+    const auto idle = wtc.Step(1000, false, 0xFF, false, 0xFF, coord.state());
+    EXPECT_FALSE(idle.needs_reinit);
+    EXPECT_FALSE(idle.has_update);
+  }
+
+  // 2. Multi-pad / firm-thumb key bitmask (e.g. 0x91 in 0x80..0xBF) toggles
+  // power cleanly, whereas floating-MISO glitches (0xFE / 0xFF) are rejected.
+  EXPECT_FALSE(wtc.Step(20, true, 0xFE, false, 0xFF, coord.state()).has_update);
+  const auto thumb_on = wtc.Step(20, true, 0x91, false, 0xFF, coord.state());
+  EXPECT_TRUE(thumb_on.has_update);
+  EXPECT_TRUE(thumb_on.toggle_power);
+  EXPECT_TRUE(thumb_on.on);
+  (void)coord.NotifyLocalTouchState(
+      thumb_on.on, thumb_on.slider_0_100, thumb_on.brightness_pct);
+  for (int i = 0; i < 20; ++i) {
+    (void)wtc.Step(20, false, 0xFF, false, 0xFF, coord.state());
+  }
+
+  // 3. Even if INT1 (color-temp chip) hits the 10,000 ms stuck-INT watchdog
+  // boundary on the exact tick the user taps Power on CS0 (0x81), the power
+  // tap MUST NOT be swallowed!
+  for (int i = 0; i < 399; ++i) {
+    (void)wtc.Step(25, false, 0xFF, true, 25, coord.state());
+  }
+  const auto boundary_tap = wtc.Step(25, true, 0x81, true, 25, coord.state());
+  EXPECT_TRUE(boundary_tap.has_update);
+  EXPECT_TRUE(boundary_tap.toggle_power);
+  EXPECT_FALSE(boundary_tap.on);
+  (void)coord.NotifyLocalTouchState(
+      boundary_tap.on, boundary_tap.slider_0_100, boundary_tap.brightness_pct);
+  EXPECT_FALSE(coord.state().on);
+}
+
 }  // namespace
 }  // namespace open_dlight::rpc
 
