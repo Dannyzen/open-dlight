@@ -39,9 +39,12 @@
 #include "esp_mac.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
+#include "esp_rom_gpio.h"
+#include "esp_rom_sys.h"
 #include "esp_system.h"
 #include "esp_timer.h"
 #include "esp_wifi.h"
+#include "soc/gpio_sig_map.h"
 #ifdef CONFIG_ETH_USE_OPENETH
 #include "esp_eth.h"
 #endif
@@ -115,6 +118,27 @@ rpc::TouchGestureTracker g_touch_tracker{};
 rpc::PresenceAutoWakeEngine g_presence_engine{};
 volatile uint32_t g_ble_adv_seen_count = 0U;
 volatile bool g_mdns_announce_needed = false;
+
+struct WtcTouchDiagnostics {
+  volatile bool spi_ready = false;
+  volatile uint8_t pre_int0 = 1U;
+  volatile uint8_t pre_int1 = 1U;
+  volatile uint8_t pre_rx0 = 0xFFU;
+  volatile uint8_t pre_rx1 = 0xFFU;
+  volatile uint8_t last_rx0 = 0xFFU;
+  volatile uint8_t last_rx1 = 0xFFU;
+  volatile uint8_t last_valid_rx0 = 0xFFU;
+  volatile uint8_t last_valid_rx1 = 0xFFU;
+  volatile uint32_t int0_edges = 0U;
+  volatile uint32_t int1_edges = 0U;
+  volatile uint32_t reinit_count = 0U;
+  volatile uint32_t reinit_fail_count = 0U;
+};
+
+WtcTouchDiagnostics g_wtc_diag{};
+TaskHandle_t g_touch_task_handle = nullptr;
+volatile bool g_wtc0_irq_latched = false;
+volatile bool g_wtc1_irq_latched = false;
 
 class EspMegawinUartSink final : public rpc::MegawinTxSink {
  public:
@@ -437,7 +461,9 @@ uint8_t Wtc401ReadKey(spi_device_handle_t spi, int cs_gpio) {
   t.length = 0;
   t.rxlength = 8;
   (void)gpio_set_level(static_cast<gpio_num_t>(cs_gpio), 0);
+  esp_rom_delay_us(60);
   const esp_err_t err = spi_device_polling_transmit(spi, &t);
+  esp_rom_delay_us(20);
   (void)gpio_set_level(static_cast<gpio_num_t>(cs_gpio), 1);
   return err == ESP_OK ? t.rx_data[0] : 0xFFU;
 }
@@ -451,61 +477,109 @@ void Wtc401WriteSensitivity(spi_device_handle_t spi,
   t.rxlength = 0;
   t.tx_data[0] = static_cast<uint8_t>(sensitivity_0_31 & 0x1FU);
   (void)gpio_set_level(static_cast<gpio_num_t>(cs_gpio), 0);
+  esp_rom_delay_us(60);
   (void)spi_device_polling_transmit(spi, &t);
+  esp_rom_delay_us(20);
   (void)gpio_set_level(static_cast<gpio_num_t>(cs_gpio), 1);
 }
 
-bool Wtc401InitAndConfigure(spi_device_handle_t& wtc_spi) {
-  if (wtc_spi != nullptr) {
-    (void)spi_bus_remove_device(wtc_spi);
-    wtc_spi = nullptr;
-    (void)spi_bus_free(SPI2_HOST);
-  }
+void Wtc401EnterReadOnlyMosiMode() {
+  esp_rom_gpio_connect_out_signal(
+      kPins.touch_spi_mosi_or_i2c_scl_gpio, SIG_GPIO_OUT_IDX, false, false);
+  (void)gpio_set_direction(
+      static_cast<gpio_num_t>(kPins.touch_spi_mosi_or_i2c_scl_gpio),
+      GPIO_MODE_INPUT);
+  (void)gpio_set_pull_mode(
+      static_cast<gpio_num_t>(kPins.touch_spi_mosi_or_i2c_scl_gpio),
+      GPIO_PULLUP_ONLY);
+}
 
+void Wtc401ProgramSensitivityNonDestructive(spi_device_handle_t wtc_spi,
+                                            uint8_t sens_0_31) {
+  if (wtc_spi == nullptr) {
+    return;
+  }
+  (void)gpio_set_direction(
+      static_cast<gpio_num_t>(kPins.touch_spi_mosi_or_i2c_scl_gpio),
+      GPIO_MODE_INPUT_OUTPUT);
+  esp_rom_gpio_connect_out_signal(
+      kPins.touch_spi_mosi_or_i2c_scl_gpio, HSPID_OUT_IDX, false, false);
+  esp_rom_delay_us(25);
+
+  Wtc401WriteSensitivity(wtc_spi, kPins.touch_wtc0_cs_gpio, sens_0_31);
+  vTaskDelay(pdMS_TO_TICKS(5));
+  Wtc401WriteSensitivity(
+      wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio, sens_0_31);
+
+  Wtc401EnterReadOnlyMosiMode();
+  vTaskDelay(pdMS_TO_TICKS(50));
+  g_wtc_diag.last_rx0 = Wtc401ReadKey(wtc_spi, kPins.touch_wtc0_cs_gpio);
+  g_wtc_diag.last_rx1 =
+      Wtc401ReadKey(wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio);
+}
+
+bool Wtc401InitSpiOnce(spi_device_handle_t& wtc_spi) {
+  if (wtc_spi != nullptr) {
+    return true;
+  }
   spi_bus_config_t buscfg{};
   buscfg.mosi_io_num = kPins.touch_spi_mosi_or_i2c_scl_gpio;
   buscfg.miso_io_num = kPins.touch_spi_miso_or_i2c_sda_gpio;
   buscfg.sclk_io_num = kPins.touch_spi_sclk_gpio;
   buscfg.quadwp_io_num = -1;
   buscfg.quadhd_io_num = -1;
+  buscfg.data4_io_num = -1;
+  buscfg.data5_io_num = -1;
+  buscfg.data6_io_num = -1;
+  buscfg.data7_io_num = -1;
   buscfg.max_transfer_sz = 8;
-  if (spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_DISABLED) != ESP_OK) {
+  const esp_err_t bus_err =
+      spi_bus_initialize(SPI2_HOST, &buscfg, SPI_DMA_DISABLED);
+  if (bus_err != ESP_OK && bus_err != ESP_ERR_INVALID_STATE) {
+    g_wtc_diag.reinit_fail_count = g_wtc_diag.reinit_fail_count + 1U;
     return false;
   }
 
   spi_device_interface_config_t devcfg{};
-  devcfg.clock_speed_hz = 1000000;
+  devcfg.clock_speed_hz = 200000;
   devcfg.mode = 3;
   devcfg.spics_io_num = -1;
   devcfg.flags = SPI_DEVICE_HALFDUPLEX;
   devcfg.queue_size = 1;
   if (spi_bus_add_device(SPI2_HOST, &devcfg, &wtc_spi) != ESP_OK) {
-    (void)spi_bus_free(SPI2_HOST);
+    g_wtc_diag.reinit_fail_count = g_wtc_diag.reinit_fail_count + 1U;
     return false;
   }
-
-  // Program factory sensitivity 31 (0x1F) on both WTC401 chips, then switch
-  // GPIO 27 (MOSI) to pulled-up input for read-only half-duplex polling,
-  // matching stock Google v3.0.4 `hsw_touch_wt401_internal_set_sens`.
-  Wtc401WriteSensitivity(wtc_spi, kPins.touch_wtc0_cs_gpio, 31U);
-  Wtc401WriteSensitivity(wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio, 31U);
-
-  gpio_config_t mosi_in_cfg{};
-  mosi_in_cfg.pin_bit_mask = (1ULL << kPins.touch_spi_mosi_or_i2c_scl_gpio);
-  mosi_in_cfg.mode = GPIO_MODE_INPUT;
-  mosi_in_cfg.pull_up_en = GPIO_PULLUP_ENABLE;
-  mosi_in_cfg.pull_down_en = GPIO_PULLDOWN_DISABLE;
-  (void)gpio_config(&mosi_in_cfg);
-  (void)gpio_set_level(
-      static_cast<gpio_num_t>(kPins.touch_spi_mosi_or_i2c_scl_gpio), 1);
-
-  vTaskDelay(pdMS_TO_TICKS(50));
-  (void)Wtc401ReadKey(wtc_spi, kPins.touch_wtc0_cs_gpio);
-  (void)Wtc401ReadKey(wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio);
+  g_wtc_diag.spi_ready = true;
   return true;
 }
 
+void IRAM_ATTR Wtc0IntIsrHandler(void* /*arg*/) {
+  g_wtc0_irq_latched = true;
+  g_wtc_diag.int0_edges = g_wtc_diag.int0_edges + 1U;
+  BaseType_t hpw = pdFALSE;
+  if (g_touch_task_handle != nullptr) {
+    vTaskNotifyGiveFromISR(g_touch_task_handle, &hpw);
+  }
+  if (hpw == pdTRUE) {
+    portYIELD_FROM_ISR();
+  }
+}
+
+void IRAM_ATTR Wtc1IntIsrHandler(void* /*arg*/) {
+  g_wtc1_irq_latched = true;
+  g_wtc_diag.int1_edges = g_wtc_diag.int1_edges + 1U;
+  BaseType_t hpw = pdFALSE;
+  if (g_touch_task_handle != nullptr) {
+    vTaskNotifyGiveFromISR(g_touch_task_handle, &hpw);
+  }
+  if (hpw == pdTRUE) {
+    portYIELD_FROM_ISR();
+  }
+}
+
 void TouchAndPinholeTask(void* /*arg*/) {
+  g_touch_task_handle = xTaskGetCurrentTaskHandle();
   spi_device_handle_t wtc_spi = nullptr;
   const bool use_wtc401 = (std::strcmp(g_hw_rev_str, "1.2") == 0);
   if (use_wtc401) {
@@ -523,18 +597,49 @@ void TouchAndPinholeTask(void* /*arg*/) {
     int_cfg.pin_bit_mask =
         (1ULL << kPins.touch_wtc0_int_gpio) | (1ULL << kPins.touch_wtc1_int_gpio);
     int_cfg.mode = GPIO_MODE_INPUT;
+    int_cfg.intr_type = GPIO_INTR_NEGEDGE;
     (void)gpio_config(&int_cfg);
 
-    (void)Wtc401InitAndConfigure(wtc_spi);
+    g_wtc_diag.pre_int0 = static_cast<uint8_t>(
+        gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc0_int_gpio)));
+    g_wtc_diag.pre_int1 = static_cast<uint8_t>(
+        gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc1_int_gpio)));
+
+    if (Wtc401InitSpiOnce(wtc_spi)) {
+      Wtc401EnterReadOnlyMosiMode();
+      vTaskDelay(pdMS_TO_TICKS(10));
+      g_wtc_diag.pre_rx0 = Wtc401ReadKey(wtc_spi, kPins.touch_wtc0_cs_gpio);
+      g_wtc_diag.pre_rx1 =
+          Wtc401ReadKey(wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio);
+      Wtc401ProgramSensitivityNonDestructive(wtc_spi, 31U);
+    }
+
+    const esp_err_t isr_err = gpio_install_isr_service(0);
+    if (isr_err == ESP_OK || isr_err == ESP_ERR_INVALID_STATE) {
+      (void)gpio_isr_handler_add(
+          static_cast<gpio_num_t>(kPins.touch_wtc0_int_gpio),
+          &Wtc0IntIsrHandler,
+          nullptr);
+      (void)gpio_isr_handler_add(
+          static_cast<gpio_num_t>(kPins.touch_wtc1_int_gpio),
+          &Wtc1IntIsrHandler,
+          nullptr);
+    }
   }
 
   uint32_t pinhole_held_ms = 0U;
+  uint32_t spi_retry_ms = 0U;
+  int64_t last_loop_us = esp_timer_get_time();
   rpc::Wtc401TouchDecoder wtc_decoder{};
   while (true) {
-    vTaskDelay(pdMS_TO_TICKS(25));
+    (void)ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(20));
+    const int64_t now_us = esp_timer_get_time();
+    const uint32_t dt_ms = static_cast<uint32_t>(
+        std::clamp<int64_t>((now_us - last_loop_us) / 1000LL, 1LL, 50LL));
+    last_loop_us = now_us;
 
     if (gpio_get_level(static_cast<gpio_num_t>(kPins.pinhole_reset_btn_gpio)) == 0) {
-      pinhole_held_ms += 25U;
+      pinhole_held_ms += dt_ms;
       if (pinhole_held_ms >= 3000U) {
         ESP_LOGW(kLogTag, "Pinhole held 3s -> rolling back to stock ota_0!");
         (void)g_boot_ctrl.RollbackToPreviousSlotAndReboot();
@@ -549,23 +654,67 @@ void TouchAndPinholeTask(void* /*arg*/) {
       pinhole_held_ms = 0U;
     }
 
-    if (wtc_spi == nullptr) {
+    if (!use_wtc401) {
       continue;
     }
+    if (wtc_spi == nullptr) {
+      spi_retry_ms += dt_ms;
+      if (spi_retry_ms >= 2000U) {
+        spi_retry_ms = 0U;
+        if (Wtc401InitSpiOnce(wtc_spi)) {
+          Wtc401ProgramSensitivityNonDestructive(wtc_spi, 31U);
+        }
+      }
+      continue;
+    }
+
+    const bool irq0 = g_wtc0_irq_latched;
+    const bool irq1 = g_wtc1_irq_latched;
+    g_wtc0_irq_latched = false;
+    g_wtc1_irq_latched = false;
+
     const bool int0_low =
         (gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc0_int_gpio)) == 0);
     const bool int1_low =
         (gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc1_int_gpio)) == 0);
-    const uint8_t d0 =
-        int0_low ? Wtc401ReadKey(wtc_spi, kPins.touch_wtc0_cs_gpio) : 0xFFU;
-    const uint8_t d1 =
-        int1_low ? Wtc401ReadKey(wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio)
-                 : 0xFFU;
+
+    uint8_t d0 = 0xFFU;
+    if (int0_low || irq0) {
+      d0 = Wtc401ReadKey(wtc_spi, kPins.touch_wtc0_cs_gpio);
+      if ((d0 == 0xFFU || d0 == 0x00U) &&
+          gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc0_int_gpio)) ==
+              0) {
+        esp_rom_delay_us(120);
+        d0 = Wtc401ReadKey(wtc_spi, kPins.touch_wtc0_cs_gpio);
+      }
+      g_wtc_diag.last_rx0 = d0;
+      if (d0 != 0xFFU && d0 != 0x00U) {
+        g_wtc_diag.last_valid_rx0 = d0;
+      }
+    }
+    uint8_t d1 = 0xFFU;
+    if (int1_low || irq1) {
+      d1 = Wtc401ReadKey(wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio);
+      if ((d1 == 0xFFU || d1 == 0x00U) &&
+          gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc1_int_gpio)) ==
+              0) {
+        esp_rom_delay_us(120);
+        d1 = Wtc401ReadKey(wtc_spi, kPins.touch_wtc1_cs_or_tk18_int_gpio);
+      }
+      g_wtc_diag.last_rx1 = d1;
+      if (d1 != 0xFFU && d1 != 0x00U) {
+        g_wtc_diag.last_valid_rx1 = d1;
+      }
+    }
+
+    const bool eff_int0 = int0_low || (irq0 && d0 != 0xFFU && d0 != 0x00U);
+    const bool eff_int1 = int1_low || (irq1 && d1 != 0xFFU && d1 != 0x00U);
 
     bool do_reinit = false;
     if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
       const auto cur = g_coordinator.state();
-      const auto step = wtc_decoder.Step(25U, int0_low, d0, int1_low, d1, cur);
+      const auto step =
+          wtc_decoder.Step(dt_ms, eff_int0, d0, eff_int1, d1, cur);
       do_reinit = step.needs_reinit;
       if (step.has_update) {
         TouchOtaActivity();
@@ -585,7 +734,8 @@ void TouchAndPinholeTask(void* /*arg*/) {
       (void)xSemaphoreGive(g_coord_mutex);
     }
     if (do_reinit) {
-      (void)Wtc401InitAndConfigure(wtc_spi);
+      g_wtc_diag.reinit_count = g_wtc_diag.reinit_count + 1U;
+      Wtc401ProgramSensitivityNonDestructive(wtc_spi, 31U);
     }
   }
 }
@@ -1152,7 +1302,7 @@ esp_err_t HandleGetInfo(httpd_req_t* req) {
   const int len = std::snprintf(
       json,
       sizeof(json),
-      "{\"project\":\"open_dlight\",\"version\":\"0.5.1\",\"hw_rev\":\"%s\","
+      "{\"project\":\"open_dlight\",\"version\":\"0.5.2\",\"hw_rev\":\"%s\","
       "\"mac_address\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
       "\"google_home_bridge\":%s,"
       "\"running_partition\":\"%s\",\"next_partition\":\"%s\","
@@ -1220,17 +1370,54 @@ esp_err_t HandleGetTouch(httpd_req_t* req) {
     (void)xSemaphoreGive(g_coord_mutex);
   }
 
-  char json[256]{};
+#ifndef CONFIG_ETH_USE_OPENETH
+  const bool cur_int0_low =
+      (gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc0_int_gpio)) == 0);
+  const bool cur_int1_low =
+      (gpio_get_level(static_cast<gpio_num_t>(kPins.touch_wtc1_int_gpio)) == 0);
+#else
+  const bool cur_int0_low = false;
+  const bool cur_int1_low = false;
+#endif
+  const unsigned long uptime_s =
+      static_cast<unsigned long>(esp_timer_get_time() / 1000000LL);
+  const int reset_reason = static_cast<int>(esp_reset_reason());
+
+  char json[512]{};
   const int len = std::snprintf(
       json,
       sizeof(json),
       "{\"touch_seq\":%lu,\"last_gesture\":\"%s\",\"on\":%s,"
-      "\"brightness_pct\":%u,\"color_temp_kelvin\":%u}",
+      "\"brightness_pct\":%u,\"color_temp_kelvin\":%u,"
+      "\"wtc_spi_ready\":%s,\"int0_low\":%s,\"int1_low\":%s,"
+      "\"int0_edges\":%lu,\"int1_edges\":%lu,"
+      "\"pre_int0\":%u,\"pre_int1\":%u,\"pre_rx0\":%u,\"pre_rx1\":%u,"
+      "\"last_rx0\":%u,\"last_rx1\":%u,"
+      "\"last_valid_rx0\":%u,\"last_valid_rx1\":%u,"
+      "\"reinit_count\":%lu,\"reinit_fail_count\":%lu,"
+      "\"uptime_s\":%lu,\"reset_reason\":%d}",
       static_cast<unsigned long>(seq),
       rpc::TouchGestureName(gest),
       st.on ? "true" : "false",
       static_cast<unsigned>(st.brightness_pct),
-      static_cast<unsigned>(st.color_temp_kelvin));
+      static_cast<unsigned>(st.color_temp_kelvin),
+      g_wtc_diag.spi_ready ? "true" : "false",
+      cur_int0_low ? "true" : "false",
+      cur_int1_low ? "true" : "false",
+      static_cast<unsigned long>(g_wtc_diag.int0_edges),
+      static_cast<unsigned long>(g_wtc_diag.int1_edges),
+      static_cast<unsigned>(g_wtc_diag.pre_int0),
+      static_cast<unsigned>(g_wtc_diag.pre_int1),
+      static_cast<unsigned>(g_wtc_diag.pre_rx0),
+      static_cast<unsigned>(g_wtc_diag.pre_rx1),
+      static_cast<unsigned>(g_wtc_diag.last_rx0),
+      static_cast<unsigned>(g_wtc_diag.last_rx1),
+      static_cast<unsigned>(g_wtc_diag.last_valid_rx0),
+      static_cast<unsigned>(g_wtc_diag.last_valid_rx1),
+      static_cast<unsigned long>(g_wtc_diag.reinit_count),
+      static_cast<unsigned long>(g_wtc_diag.reinit_fail_count),
+      uptime_s,
+      reset_reason);
   httpd_resp_set_type(req, "application/json");
   return httpd_resp_send(req, json, len);
 }

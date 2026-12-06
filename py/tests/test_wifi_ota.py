@@ -19,6 +19,7 @@ from open_dlight.installer import (
     BackupBundle,
     BackupVerificationError,
     extract_factory_device_id,
+    probe_tcp3333_ota_reachability,
     push_wifi_ota_http,
     push_wifi_ota_tcp3333,
 )
@@ -231,3 +232,36 @@ def test_push_wifi_ota_tcp3333_pull_flow(
             device_id="FAKEDID9",
             consent_acknowledged=False,
         )
+
+
+def test_probe_tcp3333_ota_reachability_detects_vlan_isolation() -> None:
+    srv_sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv_sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    srv_sock.bind(("127.0.0.1", 0))
+    srv_sock.listen(2)
+    tcp_port = srv_sock.getsockname()[1]
+
+    def isolated_lamp() -> None:
+        conn, _ = srv_sock.accept()
+        with conn:
+            req = json.loads(conn.recv(2048).decode("utf-8"))
+            reply = json.dumps(
+                {"commandId": req["commandId"], "status": "SUCCESS", "swVersion": "3.0.4"}
+            ).encode("utf-8")
+            conn.sendall(struct.pack(">I", len(reply)) + reply)
+            # Simulate unilateral IoT VLAN isolation: lamp ACKs :3333 but cannot connect back!
+
+    t = threading.Thread(target=isolated_lamp, daemon=True)
+    t.start()
+    try:
+        reachable = probe_tcp3333_ota_reachability(
+            "127.0.0.1",
+            advertise_host="127.0.0.1",
+            device_id="FAKEDID9",
+            port=tcp_port,
+            timeout_s=0.3,
+        )
+        assert reachable is False
+    finally:
+        srv_sock.close()
+        t.join(timeout=2.0)

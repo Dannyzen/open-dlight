@@ -202,7 +202,6 @@ class Wtc401TouchDecoder {
   uint32_t idle_spi_ms_ = 0U;
   uint32_t power_cooldown_ms_ = 0U;
   uint32_t int_stuck_ms_ = 0U;
-  uint32_t periodic_reinit_ms_ = 0U;
   uint8_t last_raw0_ = 0xFFU;
   uint8_t last_raw1_ = 0xFFU;
 };

@@ -494,6 +494,34 @@ def push_wifi_ota_http(
         conn.close()
 
 
+def probe_tcp3333_ota_reachability(
+    host: str,
+    *,
+    advertise_host: str,
+    device_id: str,
+    port: int = 3333,
+    timeout_s: float = 3.0,
+) -> bool:
+    """Verify via a zero-write HTTP 404 callback probe that `host` reaches `advertise_host`."""
+    with UsbOtaServer(firmware_bytes=None, advertise_host=advertise_host) as srv:
+        lan = DLightLanClient(host, device_id, port=port)
+        cmd_id = f"{int(time.time() * 1000)}_{secrets.token_hex(3)}"
+        raw_req = encode_tcp_command(
+            {
+                "commandId": cmd_id,
+                "deviceId": device_id,
+                "commandType": "UPDATE",
+                "url": srv.ota_url,
+                "commands": [],
+            }
+        )
+        _ = decode_tcp_response_frame(lan._socket_exchange(raw_req))
+        deadline = time.monotonic() + max(0.1, timeout_s)
+        while time.monotonic() < deadline and not srv.requests_seen:
+            time.sleep(0.05)
+        return len(srv.requests_seen) > 0
+
+
 def push_wifi_ota_tcp3333(
     host: str,
     firmware_bytes: bytes,

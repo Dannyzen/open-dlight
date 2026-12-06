@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "open-dlight"
-version = "0.5.1"
+version = "0.5.2"
 description = "Open USB HID + Wi-Fi SDK, MCP agent server, circadian/calendar engine, and fail-closed Pigweed firmware installer for Google dLight (GED7 / GLAMP001)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
