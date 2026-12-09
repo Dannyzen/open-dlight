@@ -5,6 +5,8 @@ on:
     branches:
       - main
       - "feat/**"
+      - "fix/**"
+      - "chore/**"
   pull_request:
 
 permissions:
@@ -26,8 +28,8 @@ jobs:
       run:
         working-directory: py
     steps:
-      - uses: actions/checkout@v4
-      - uses: astral-sh/setup-uv@v5
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
         with:
           enable-cache: true
           cache-dependency-glob: "py/uv.lock"
@@ -49,11 +51,11 @@ jobs:
       run:
         working-directory: web
     steps:
-      - uses: actions/checkout@v4
-      - uses: pnpm/action-setup@v4
+      - uses: actions/checkout@v7
+      - uses: pnpm/action-setup@v6
         with:
           version: 10
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 24
           cache: "pnpm"
@@ -76,7 +78,7 @@ jobs:
       run:
         working-directory: rust/dlight_pw_kernel_core
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -91,7 +93,7 @@ jobs:
     name: C++20 Pigweed Portable Modules & Host Simulator (ASan + UBSan)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Build & run C++20 unit test suites + host simulator with ASan/UBSan
         run: |
           mkdir -p /tmp/open_dlight_ci

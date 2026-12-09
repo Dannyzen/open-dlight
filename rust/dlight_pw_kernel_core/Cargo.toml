@@ -1,8 +1,8 @@
 [package]
 name = "dlight_pw_kernel_core"
-version = "0.5.2"
-edition = "2021"
-rust-version = "1.81"
+version = "0.5.3"
+edition = "2024"
+rust-version = "1.85"
 license = "Apache-2.0"
 repository = "https://github.com/Dannyzen/open-dlight"
 description = "Memory-safe #![no_std] deterministic tick scheduler, 14W thermal guard, and temporal tunable-white waveform engine aligned with Pigweed pw_kernel for Google dLight (GED7)."

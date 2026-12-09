@@ -14,8 +14,11 @@ message LightState {
   uint32 brightness_pct = 2;      // 0..100
   uint32 color_temp_kelvin = 3;   // 2600..6000 K
   uint32 color_temp_slider = 4;   // 0..100 raw Megawin touch slider coordinate
-  uint32 warm_pwm_permille = 5;   // 0..1000 computed 16-bit LUT warm duty
-  uint32 cool_pwm_permille = 6;   // 0..1000 computed 16-bit LUT cool duty
+  uint32 warm_pwm_permille = 5;   // 0..1050 computed 14W-capped warm duty
+  uint32 cool_pwm_permille = 6;   // 0..1050 computed 14W-capped cool duty
+  uint32 ledc_warm_10bit = 7;     // 0..1023 20 kHz LEDC GPIO 33 duty
+  uint32 ledc_cool_10bit = 8;     // 0..1023 20 kHz LEDC GPIO 32 duty
+  string waveform = 9;            // "none" | "breathe" | "double_pulse" | "candle" | "pomodoro_warmdown" | "sunrise"
 }
 
 message SetLightStateRequest {

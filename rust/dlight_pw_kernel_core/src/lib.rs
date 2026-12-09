@@ -14,7 +14,7 @@
 #[forbid(unsafe_code)]
 pub mod scheduler {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct TaskId(pub usize);
+    pub struct TaskId(pub usize, u32);
 
     #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
     pub struct Priority(pub u8);
@@ -22,6 +22,7 @@ pub mod scheduler {
     #[derive(Clone, Copy)]
     struct TaskSlot {
         active: bool,
+        generation: u32,
         priority: Priority,
         period_ms: u32,
         next_deadline_ms: u64,
@@ -31,6 +32,7 @@ pub mod scheduler {
     impl TaskSlot {
         const EMPTY: Self = Self {
             active: false,
+            generation: 0,
             priority: Priority(0),
             period_ms: 0,
             next_deadline_ms: 0,
@@ -76,32 +78,37 @@ pub mod scheduler {
         ) -> Option<TaskId> {
             for (idx, slot) in self.slots.iter_mut().enumerate() {
                 if !slot.active {
+                    let next_gen = slot.generation.wrapping_add(1);
                     *slot = TaskSlot {
                         active: true,
+                        generation: next_gen,
                         priority,
                         period_ms,
                         next_deadline_ms: self.now_ms.saturating_add(u64::from(initial_delay_ms)),
                         run_count: 0,
                     };
-                    return Some(TaskId(idx));
+                    return Some(TaskId(idx, next_gen));
                 }
             }
             None
         }
 
         pub fn cancel(&mut self, id: TaskId) -> bool {
-            if let Some(slot) = self.slots.get_mut(id.0) {
-                if slot.active {
-                    *slot = TaskSlot::EMPTY;
-                    return true;
-                }
+            if let Some(slot) = self.slots.get_mut(id.0)
+                && slot.active
+                && slot.generation == id.1
+            {
+                slot.active = false;
+                return true;
             }
             false
         }
 
         #[must_use]
         pub fn run_count(&self, id: TaskId) -> u64 {
-            self.slots.get(id.0).map_or(0, |s| s.run_count)
+            self.slots
+                .get(id.0)
+                .map_or(0, |s| if s.generation == id.1 { s.run_count } else { 0 })
         }
 
         /// Advances monotonic kernel clock by `dt_ms` and invokes `on_ready(TaskId, now_ms)`
@@ -143,15 +150,18 @@ pub mod scheduler {
                 };
 
                 let fire_at = self.slots[idx].next_deadline_ms;
+                let task_gen = self.slots[idx].generation;
                 self.slots[idx].run_count = self.slots[idx].run_count.saturating_add(1);
                 let period = self.slots[idx].period_ms;
                 if period == 0 {
                     self.slots[idx].active = false;
+                } else if let Some(next_dl) = fire_at.checked_add(u64::from(period)) {
+                    self.slots[idx].next_deadline_ms = next_dl;
                 } else {
-                    self.slots[idx].next_deadline_ms = fire_at.saturating_add(u64::from(period));
+                    self.slots[idx].active = false;
                 }
 
-                on_ready(TaskId(idx), fire_at);
+                on_ready(TaskId(idx, task_gen), fire_at);
                 dispatched += 1;
             }
 
@@ -336,11 +346,7 @@ pub mod engine {
             Some(p) => u32::from(p.min(1000)),
             None => {
                 let quad = (u32::from(bri) * u32::from(bri) * 1000 + 5000) / 10000;
-                if bri > 0 && quad == 0 {
-                    1
-                } else {
-                    quad
-                }
+                if bri > 0 && quad == 0 { 1 } else { quad }
             }
         };
 
@@ -495,7 +501,8 @@ pub mod engine {
                 let total_budget = u64::from(wf.period_ms) * u64::from(wf.cycles_limit);
                 if wf.elapsed_ms >= total_budget {
                     self.waveform = None;
-                    if wf.kind == WaveformKind::Sunrise {
+                    if wf.kind == WaveformKind::Sunrise || wf.kind == WaveformKind::PomodoroWarmdown
+                    {
                         self.steady.on = true;
                         self.steady.brightness_pct = wf.peak_brightness_pct;
                         self.steady.color_temp_kelvin = wf.target_kelvin;
@@ -612,10 +619,30 @@ pub mod engine {
 #[cfg(feature = "ffi")]
 pub mod ffi {
     use crate::engine::{HardwarePwmFrame, KernelLightEngine, WaveformKind};
+    use core::mem::{align_of, size_of};
+
+    /// Matches `DLightKernelLightEngineOpaque` (`uint64_t _opaque[8]`) in C header.
+    pub const OPAQUE_STORAGE_BYTES: usize = 64;
+    pub const OPAQUE_STORAGE_ALIGN: usize = 8;
+
+    const _: () = {
+        assert!(size_of::<KernelLightEngine>() <= OPAQUE_STORAGE_BYTES);
+        assert!(align_of::<KernelLightEngine>() <= OPAQUE_STORAGE_ALIGN);
+    };
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn dlight_rust_engine_size() -> usize {
+        size_of::<KernelLightEngine>()
+    }
+
+    #[unsafe(no_mangle)]
+    pub extern "C" fn dlight_rust_engine_align() -> usize {
+        align_of::<KernelLightEngine>()
+    }
 
     /// # Safety
     /// `out_engine` must be null or point to valid, aligned, writable storage for `KernelLightEngine`.
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn dlight_rust_engine_init(out_engine: *mut KernelLightEngine) -> bool {
         if out_engine.is_null() {
             return false;
@@ -630,7 +657,7 @@ pub mod ffi {
 
     /// # Safety
     /// `engine` and `out_frame` must be null or point to valid, non-aliasing, aligned storage.
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn dlight_rust_engine_set_steady(
         engine: *mut KernelLightEngine,
         has_on: bool,
@@ -660,7 +687,7 @@ pub mod ffi {
 
     /// # Safety
     /// `engine` and `out_frame` must be null or point to valid, non-aliasing, aligned storage.
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn dlight_rust_engine_start_waveform(
         engine: *mut KernelLightEngine,
         waveform_kind: u8,
@@ -691,7 +718,7 @@ pub mod ffi {
 
     /// # Safety
     /// `engine` and `out_frame` must be null or point to valid, non-aliasing, aligned storage.
-    #[no_mangle]
+    #[unsafe(no_mangle)]
     pub unsafe extern "C" fn dlight_rust_engine_tick(
         engine: *mut KernelLightEngine,
         dt_ms: u32,

@@ -136,7 +136,8 @@ const ComputedState& LightingEngine::Tick(uint32_t dt_ms) noexcept {
     if (waveform_.elapsed_ms >= budget) {
       const WaveformKind finished_kind = waveform_.kind;
       waveform_.kind = WaveformKind::kNone;
-      if (finished_kind == WaveformKind::kSunrise) {
+      if (finished_kind == WaveformKind::kSunrise ||
+          finished_kind == WaveformKind::kPomodoroWarmdown) {
         steady_on_ = true;
         steady_brightness_pct_ = waveform_.peak_brightness_pct;
         steady_kelvin_ = waveform_.target_kelvin;

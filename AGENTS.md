@@ -11,7 +11,7 @@ Canonical engineering, safety, and verification guide for AI coding agents worki
 | `modules/megawin_codec/` | C++20 (`pw_cc_library`) | Zero-heap `0x55AA` + `CRC-16/XMODEM` framing & streaming ring-buffer decoder for the `MG84FL54BD` coprocessor |
 | `modules/lighting_engine/` | C++20 (`pw_cc_library`) | `2600K–6000K` tunable-white mixer, `1,050`-permille `14W` thermal limiter, off-safe state staging, and `50 Hz` temporal waveform synthesizer |
 | `modules/rpc_service/` | C++20 (`pw_cc_library`) | `DLightCoordinator`, `OtaRollbackGuard` (`60s`), `TouchGestureTracker`, `PresenceAutoWakeEngine`, and Google Home Local SDK (`_ged7._tcp` mDNS, UDP `:9478`, TCP `:3333`) |
-| `rust/dlight_pw_kernel_core/` | `#![no_std]` Rust (`1.81+`) | `#[forbid(unsafe_code)]` core priority/deadline tick scheduler, `14W` thermal guard, and waveform engine modeled on `@pigweed//pw_kernel` (`#[repr(C)]` FFI in `include/`) |
+| `rust/dlight_pw_kernel_core/` | `#![no_std]` Rust (`1.85+`, Edition 2024) | `#[forbid(unsafe_code)]` core priority/deadline tick scheduler, `14W` thermal guard, and waveform engine modeled on `@pigweed//pw_kernel` (`#[repr(C)]` FFI in `include/`) |
 | `targets/esp32_ged7/` | ESP-IDF `v5.3.2` + C++20 | Physical `GED7` Dual-OTA firmware (`20 kHz` `10-bit` `LEDC` `GPIO 32/33/15`, `UART1` `GPIO 18/5`, `WTC401` SPI touch, `GPIO 13` 3s pinhole rollback, NimBLE + LAN presence, HTTP `:3380`, wireless `/api/ota`) |
 | `targets/host_simulator/` | C++20 | Deterministic macOS/Linux loopback simulator (`//:simulator`) |
 | `py/` | Python `3.11+` (`uv`, zero deps) | `open-dlight` CLI, USB HID + LAN SDK, JSON-RPC 2.0 `mcp` server, `calendar-watch` `.ics`/JSON alerting, and fail-closed `4 MiB` backup/OTA installer |
@@ -22,7 +22,7 @@ Canonical engineering, safety, and verification guide for AI coding agents worki
 
 ## 2. Mandatory Hardware & Security Invariants
 
-1. **Never send HID Feature Report `0x40`:** Report ID `0x40` (`[0x40, 0xaa, 0x55, 0x5a, 0xa5, 0x55, 0xaa, 0xa5]`) reboots the `MG84FL54BD` bridge into one-way ISP DFU mode (`0x0e6a:0x0050`). Leave `MG84FL54BD` stock (`ADR-0002`).
+1. **Never send HID Feature Report `0x40`:** Report ID `0x40` (`[0x40, 0xaa, 0x55, 0x5a, 0xa5, 0x55, 0xaa, 0xa5]`) reboots the `MG84FL54BD` bridge into one-way ISP DFU mode (`0x0E6A:0x030B`). Leave `MG84FL54BD` stock (`ADR-0002`).
 2. **`24V` Barrel Brick vs. Direct USB-C:** Never instruct users to connect direct unisolated USB-C while `24V` barrel power is plugged in (`ADR-0003`; see `docs/hardware/safety_and_teardown.md`). Use wireless HTTP `:3380` / `open-dlight wifi-ota` whenever running on `24V`.
 3. **`14W` Thermal Ceiling:** Combined `warm_permille + cool_permille` must never exceed `1,050` permille (`10-bit` `LEDC <= 1023`).
 4. **Dual-OTA Safety:** Keep stock Google `v3.0.4` untouched in `ota_0` (`0x020000`) and `factory_nvs` (`0x340000` `google_cfg`) read-only; stage custom firmware into inactive `ota_1` (`0x1B0000`).

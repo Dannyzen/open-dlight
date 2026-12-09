@@ -15,7 +15,7 @@ Feature: Fail-Closed Repeatable Pigweed Firmware Installation and Factory Recove
     When the guided install workflow runs
     Then a ".dlight-backup.tar.gz" archive is written with flash.bin, usb_info.json, lut.json, and manifest.json
     And the archive is re-opened from disk to verify flash_size_bytes == 4194304 and SHA-256 integrity
-    And only after verification succeeds are the partition table, factory_cal, and Pigweed ota_0 written
+    And only after verification succeeds are the partition table (0x008000) and Pigweed ota_0 (0x020000) written
 
   Scenario: Restoring stock Google factory firmware losslessly
     Given a verified ".dlight-backup.tar.gz" archive on disk

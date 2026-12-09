@@ -4,13 +4,13 @@ build-backend = "hatchling.build"
 
 [project]
 name = "open-dlight"
-version = "0.5.2"
+version = "0.5.3"
 description = "Open USB HID + Wi-Fi SDK, MCP agent server, circadian/calendar engine, and fail-closed Pigweed firmware installer for Google dLight (GED7 / GLAMP001)."
 readme = "README.md"
 license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
-  "tzdata>=2024.2; sys_platform == 'win32'",
+  "tzdata>=2026.1; sys_platform == 'win32'",
 ]
 
 [project.urls]
@@ -19,18 +19,18 @@ Repository = "https://github.com/Dannyzen/open-dlight"
 Issues = "https://github.com/Dannyzen/open-dlight/issues"
 
 [project.optional-dependencies]
-esp = ["esptool>=4.8.1"]
-usb = ["hidapi>=0.14.0"]
+esp = ["esptool>=5.7.0"]
+usb = ["hidapi>=0.16.0"]
 
 [project.scripts]
 open-dlight = "open_dlight.cli:main"
 
 [dependency-groups]
 dev = [
-  "mypy>=1.15.0",
-  "pytest>=8.3.0",
-  "pytest-cov>=6.0.0",
-  "ruff>=0.11.0",
+  "mypy>=2.4.0",
+  "pytest>=9.2.0",
+  "pytest-cov>=7.1.0",
+  "ruff>=0.17.0",
 ]
 
 [tool.hatch.build.targets.wheel]

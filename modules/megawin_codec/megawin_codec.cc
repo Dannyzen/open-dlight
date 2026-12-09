@@ -12,9 +12,12 @@ size_t EncodeFrame(uint16_t opcode,
                    std::span<const uint8_t> payload,
                    uint8_t seq,
                    std::span<uint8_t> out) noexcept {
+  if (payload.size() > (kMaxTailLen - kMinTailLen)) {
+    return 0U;
+  }
   const size_t tail_len = 2U + payload.size() + 1U + 2U;
   const size_t total_len = 4U + tail_len;
-  if (tail_len > kMaxTailLen || out.size() < total_len) {
+  if (out.size() < total_len) {
     return 0U;
   }
 

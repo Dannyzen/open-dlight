@@ -18,7 +18,7 @@
    - **RISC-V Drop-in Today (`qemu_virt_riscv32` / `ESP32-C3` / `ESP32-C6`):** `dlight_pw_kernel_core` compiles unmodified on `riscv32imc-unknown-none-elf` on top of `@pigweed//pw_kernel/kernel:kernel`.
    - **Xtensa LX6 Native Kernel Port (`arch/xtensa`):** Adding `pw_kernel/arch/xtensa` requires implementing `ArchInterface` (`SpinLock` via `S32C1I` / `RSIL`, context switch frame for windowed ABI `PS.WOE` `a0..a15`, and `CCOUNT`/`CCOMPARE0` tick timer ISR) compiled under `esp-rs`.
 3. **Expose First-Class Agentic Control (`open-dlight mcp` + HTTP `:3380` + USB `0x55AA`):**
-   - Provide a zero-dependency Model Context Protocol (`MCP`) stdio server (`open-dlight mcp`) and `open-dlight fx` CLI translating high-level semantic agent states (`thinking_warm_breathe`, `needs_approval_amber_pulse`, `task_complete_cool_chime`, `ci_failed_alert`, `focus_daylight_5200k`, `wind_down_2700k`) into safe Tunable-White (`2600K..6000K`) + temporal waveform commands over either standalone HTTP `:3380` (`60 Hz` on-device hardware PWM) or stock/standalone USB HID `0x55AA`.
+   - Provide a zero-dependency Model Context Protocol (`MCP`) stdio server (`open-dlight mcp`) and `open-dlight fx` CLI translating high-level semantic agent states (`thinking_warm_breathe`, `needs_approval_amber_pulse`, `task_complete_cool_chime`, `ci_failed_alert`, `focus_daylight_5200k`, `wind_down_2700k`) into safe Tunable-White (`2600K..6000K`) + temporal waveform commands over either standalone HTTP `:3380` (`50 Hz` on-device `20 kHz` `10-bit` hardware PWM) or stock/standalone USB HID `0x55AA`.
 
 ## Consequences
 

@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 
+import open_dlight
 from open_dlight.cli import main as cli_main
 from open_dlight.codec import (
     OPCODE_ACK,
@@ -158,6 +159,14 @@ def test_mcp_stdio_jsonrpc_lifecycle_usb_driver_redacts_secrets() -> None:
     by_id = {m["id"]: m for m in lines}
 
     assert by_id[1]["result"]["serverInfo"]["name"] == "open-dlight"
+    assert by_id[1]["result"]["serverInfo"]["version"] == open_dlight.__version__
+    assert open_dlight.__version__ != "0.2.0"
+
+    # Malformed JSON line must emit JSON-RPC -32700 Parse error without crashing serve_streams!
+    bad_out = io.StringIO()
+    server.serve_streams(io.StringIO("{not-json\n"), bad_out)
+    parse_err = json.loads(bad_out.getvalue().strip())
+    assert parse_err["error"]["code"] == -32700
     assert by_id[2]["result"] == {}
     assert by_id[21]["result"] == {"resources": []}
     assert by_id[22]["result"] == {"prompts": []}
@@ -306,6 +315,12 @@ def test_standalone_http_driver_and_cli_fx_subcommand(
         assert cli_main(["mcp", "--host", "127.0.0.1", "--port", str(port)]) == 0
         mcp_out = json.loads(capsys.readouterr().out.strip())
         assert mcp_out["result"] == {}
+
+        # CLI `info --host` and `state --host` work seamlessly over HTTP :3380!
+        assert cli_main(["info", "--host", "127.0.0.1", "--port", str(port), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["project"] == "open_dlight"
+        assert cli_main(["state", "--host", "127.0.0.1", "--port", str(port), "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["on"] is True
     finally:
         httpd.shutdown()
         httpd.server_close()

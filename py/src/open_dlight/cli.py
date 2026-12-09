@@ -129,10 +129,18 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sub = parser.add_subparsers(dest="subcmd")
 
-    p_info = sub.add_parser("info", help="Query 0x0701 factory identity over USB.")
+    p_info = sub.add_parser(
+        "info", help="Query lamp identity over USB 0x0701 or standalone HTTP :3380 (--host)."
+    )
+    p_info.add_argument("--host", default=None, help="Standalone Pigweed lamp IP (default: USB).")
+    p_info.add_argument("--port", type=int, default=3380)
     p_info.add_argument("--json", action="store_true")
 
-    p_state = sub.add_parser("state", help="Query 0x0711 current lamp state over USB.")
+    p_state = sub.add_parser(
+        "state", help="Query current lamp state over USB 0x0711 or standalone HTTP :3380 (--host)."
+    )
+    p_state.add_argument("--host", default=None, help="Standalone Pigweed lamp IP (default: USB).")
+    p_state.add_argument("--port", type=int, default=3380)
     p_state.add_argument("--json", action="store_true")
 
     p_set = sub.add_parser("set", help="Set power, brightness, and/or warmth (off-safe).")
@@ -224,10 +232,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_linfo = sub.add_parser(
         "lan-info",
-        help="Query stock TCP :3333 QUERY_DEVICE_INFO + QUERY_DEVICE_STATES over LAN.",
+        help="Query TCP :3333 QUERY_DEVICE_INFO + QUERY_DEVICE_STATES over LAN.",
     )
     p_linfo.add_argument("--host", required=True)
     p_linfo.add_argument("--port", type=int, default=3333)
+    p_linfo.add_argument("--device-id", default=None, help="Factory GL_DID (avoids USB lookup).")
+    p_linfo.add_argument(
+        "--backup-bundle", type=Path, default=None, help="Extract GL_DID from backup bundle."
+    )
 
     p_fx = sub.add_parser(
         "fx",
@@ -436,85 +448,108 @@ def main(
 
     use_color = sys.stdout.isatty() and not getattr(args, "json", False)
 
-    if cmd_name in ("fx", "mcp", "roll", "wait-touch", "presence", "calendar-watch"):
-        driver: AgentLampDriver = (
-            StandaloneHttpLampDriver(str(args.host), port=int(args.port))
-            if args.host
-            else UsbHidLampDriver(
-                _resolve_hid(),
-                step_delay_s=float(getattr(args, "step_delay", 0.09)),
-            )
-        )
-        if cmd_name == "mcp":
-            McpStdioServer(driver).serve_streams(sys.stdin, sys.stdout)
-            return 0
-        if cmd_name == "wait-touch":
-            res_wt = driver.wait_for_touch(timeout_s=float(args.timeout))
-            print(json.dumps(res_wt, indent=2 if args.json else None))
-            return 0 if res_wt.get("decision") == "approved" else 1
-        if cmd_name == "presence":
-            en_flag = True if args.enable else (False if args.disable else None)
-            res_pr = driver.configure_presence(
-                enabled=en_flag,
-                rssi_threshold_dbm=args.rssi_threshold,
-                auto_off_timeout_s=args.auto_off_s,
-                wake_kelvin=args.wake_kelvin,
-                wake_brightness_pct=args.wake_bright,
-                ble_filter=args.ble_filter,
-                phone_ip=args.phone_ip,
-            )
-            print(json.dumps(res_pr, indent=2))
-            return 0
-        if cmd_name == "calendar-watch":
-            cal_events: list[CalendarEvent] = []
-            if args.ics_file is not None:
-                cal_events.extend(parse_ics_events(Path(args.ics_file).read_text(encoding="utf-8")))
-            if args.ics_url:
-                cal_events.extend(parse_ics_events(fetch_ics_url(str(args.ics_url))))
-            if args.events_json is not None:
-                raw_items = json.loads(Path(args.events_json).read_text(encoding="utf-8"))
-                items = raw_items.get("value", []) if isinstance(raw_items, dict) else raw_items
-                cal_events.extend(parse_json_events(items))
-            now_dt = (
-                datetime.fromisoformat(str(args.now_iso).replace("Z", "+00:00"))
-                if args.now_iso
-                else None
-            )
-            fired = check_and_alert_upcoming_meetings(
-                cal_events,
-                driver,
-                now_utc=now_dt,
-                lead_minutes=float(args.lead_minutes),
-                state_file=args.state_file,
-            )
-            out_obj = {"checked_events": len(cal_events), "triggered": fired}
-            print(json.dumps(out_obj, indent=2 if args.json else None))
-            return 0
-        if cmd_name == "roll":
-            res_roll = driver.roll_spectrum(
-                start_kelvin=int(args.start_kelvin),
-                end_kelvin=int(args.end_kelvin),
-                start_brightness_pct=int(args.start_bright),
-                end_brightness_pct=int(args.end_bright),
-                duration_s=float(args.duration),
-                cycles=int(args.cycles),
-                pendulum=not bool(args.one_way),
-                steps=args.steps,
-            )
-            if args.json:
-                print(json.dumps(res_roll, indent=2))
-            else:
-                print(f"Completed spectrum roll: {json.dumps(res_roll)}")
-            return 0
-        res_fx = driver.signal_event(str(args.event), cycles=args.cycles)
-        if args.json:
-            print(json.dumps(res_fx, indent=2))
-        else:
-            print(f"Triggered {args.event}: {json.dumps(res_fx)}")
+    if cmd_name in ("info", "state") and getattr(args, "host", None):
+        http_drv = StandaloneHttpLampDriver(str(args.host), port=int(args.port))
+        route = "/api/info" if cmd_name == "info" else "/api/state"
+        payload = http_drv._request_json("GET", route)
+        print(json.dumps(payload, indent=2 if args.json else None))
         return 0
 
-    backend: HIDBackend = _resolve_hid()
+    if cmd_name == "lan-info" and (args.device_id or args.backup_bundle):
+        lid = (
+            str(args.device_id)
+            if args.device_id
+            else extract_factory_device_id(Path(args.backup_bundle))
+        )
+        lan = DLightLanClient(str(args.host), lid, port=int(args.port))
+        d_info = dict(lan.query_device_info())
+        d_states = dict(lan.query_device_states())
+        d_info.pop("deviceId", None)
+        d_states.pop("deviceId", None)
+        print(json.dumps({"info": d_info, "states": d_states}, indent=2))
+        return 0
+
     try:
+        if cmd_name in ("fx", "mcp", "roll", "wait-touch", "presence", "calendar-watch"):
+            driver: AgentLampDriver = (
+                StandaloneHttpLampDriver(str(args.host), port=int(args.port))
+                if args.host
+                else UsbHidLampDriver(
+                    _resolve_hid(),
+                    step_delay_s=float(getattr(args, "step_delay", 0.09)),
+                )
+            )
+            if cmd_name == "mcp":
+                McpStdioServer(driver).serve_streams(sys.stdin, sys.stdout)
+                return 0
+            if cmd_name == "wait-touch":
+                res_wt = driver.wait_for_touch(timeout_s=float(args.timeout))
+                print(json.dumps(res_wt, indent=2 if args.json else None))
+                return 0 if res_wt.get("decision") == "approved" else 1
+            if cmd_name == "presence":
+                en_flag = True if args.enable else (False if args.disable else None)
+                res_pr = driver.configure_presence(
+                    enabled=en_flag,
+                    rssi_threshold_dbm=args.rssi_threshold,
+                    auto_off_timeout_s=args.auto_off_s,
+                    wake_kelvin=args.wake_kelvin,
+                    wake_brightness_pct=args.wake_bright,
+                    ble_filter=args.ble_filter,
+                    phone_ip=args.phone_ip,
+                )
+                print(json.dumps(res_pr, indent=2))
+                return 0
+            if cmd_name == "calendar-watch":
+                cal_events: list[CalendarEvent] = []
+                if args.ics_file is not None:
+                    cal_events.extend(
+                        parse_ics_events(Path(args.ics_file).read_text(encoding="utf-8"))
+                    )
+                if args.ics_url:
+                    cal_events.extend(parse_ics_events(fetch_ics_url(str(args.ics_url))))
+                if args.events_json is not None:
+                    raw_items = json.loads(Path(args.events_json).read_text(encoding="utf-8"))
+                    items = raw_items.get("value", []) if isinstance(raw_items, dict) else raw_items
+                    cal_events.extend(parse_json_events(items))
+                now_dt = (
+                    datetime.fromisoformat(str(args.now_iso).replace("Z", "+00:00"))
+                    if args.now_iso
+                    else None
+                )
+                fired = check_and_alert_upcoming_meetings(
+                    cal_events,
+                    driver,
+                    now_utc=now_dt,
+                    lead_minutes=float(args.lead_minutes),
+                    state_file=args.state_file,
+                )
+                out_obj = {"checked_events": len(cal_events), "triggered": fired}
+                print(json.dumps(out_obj, indent=2 if args.json else None))
+                return 0
+            if cmd_name == "roll":
+                res_roll = driver.roll_spectrum(
+                    start_kelvin=int(args.start_kelvin),
+                    end_kelvin=int(args.end_kelvin),
+                    start_brightness_pct=int(args.start_bright),
+                    end_brightness_pct=int(args.end_bright),
+                    duration_s=float(args.duration),
+                    cycles=int(args.cycles),
+                    pendulum=not bool(args.one_way),
+                    steps=args.steps,
+                )
+                if args.json:
+                    print(json.dumps(res_roll, indent=2))
+                else:
+                    print(f"Completed spectrum roll: {json.dumps(res_roll)}")
+                return 0
+            res_fx = driver.signal_event(str(args.event), cycles=args.cycles)
+            if args.json:
+                print(json.dumps(res_fx, indent=2))
+            else:
+                print(f"Triggered {args.event}: {json.dumps(res_fx)}")
+            return 0
+
+        backend: HIDBackend = _resolve_hid()
         with backend as active:
             client = DLightUsbClient(active)
             if cmd_name == "info":
@@ -638,6 +673,12 @@ def main(
                         for r in srv.requests_seen
                     ]
                 print(json.dumps({"usb_ack": ack, "ota_http_hits": hits}, indent=2))
+                if not hits:
+                    print(
+                        "Error: Lamp ACKed USB UPDATE but never fetched firmware URL.",
+                        file=sys.stderr,
+                    )
+                    return 1
                 return 0
 
             if cmd_name == "lan-info":
@@ -653,6 +694,13 @@ def main(
             # Default: monitor mode
             duration: float | None = getattr(args, "duration", None)
             json_out: bool = getattr(args, "json", False)
+            if getattr(args, "raw_chunks", False):
+                client = DLightUsbClient(
+                    active,
+                    on_chunk=lambda rid, pl: print(
+                        f"[rid=0x{rid:02x} len={len(pl)}] {pl.hex()}", flush=True
+                    ),
+                )
             stop = False
 
             def _on_sigint(_sig: int, _frm: object) -> None:

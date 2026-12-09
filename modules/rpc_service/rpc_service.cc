@@ -101,7 +101,12 @@ bool ExtractJsonStringField(std::span<const uint8_t> json,
       ++p;
       size_t w = 0U;
       while (p < json.size() && json.data()[p] != '"' && w + 1U < out_cap) {
-        out[w++] = static_cast<char>(json.data()[p++]);
+        const uint8_t ch = json.data()[p++];
+        if (ch < 0x20U || ch == '\\') {
+          out[0] = '\0';
+          return false;
+        }
+        out[w++] = static_cast<char>(ch);
       }
       out[w] = '\0';
       return p < json.size() && json.data()[p] == '"';
@@ -189,16 +194,24 @@ bool WriteDnsLabels(std::span<uint8_t> buf,
   return true;
 }
 
-void WriteBe16(std::span<uint8_t> buf, size_t& pos, uint16_t v) noexcept {
+bool WriteBe16(std::span<uint8_t> buf, size_t& pos, uint16_t v) noexcept {
+  if (pos + 2U > buf.size()) {
+    return false;
+  }
   buf[pos++] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
   buf[pos++] = static_cast<uint8_t>(v & 0xFFU);
+  return true;
 }
 
-void WriteBe32(std::span<uint8_t> buf, size_t& pos, uint32_t v) noexcept {
+bool WriteBe32(std::span<uint8_t> buf, size_t& pos, uint32_t v) noexcept {
+  if (pos + 4U > buf.size()) {
+    return false;
+  }
   buf[pos++] = static_cast<uint8_t>((v >> 24U) & 0xFFU);
   buf[pos++] = static_cast<uint8_t>((v >> 16U) & 0xFFU);
   buf[pos++] = static_cast<uint8_t>((v >> 8U) & 0xFFU);
   buf[pos++] = static_cast<uint8_t>(v & 0xFFU);
+  return true;
 }
 
 }  // namespace
@@ -254,8 +267,21 @@ void DLightCoordinator::SetMacHex12(const char* mac_hex12) noexcept {
       return;
     }
   }
-  std::memcpy(mac_hex12_, mac_hex12, 12U);
+  for (size_t i = 0; i < 12U; ++i) {
+    const char c = mac_hex12[i];
+    mac_hex12_[i] = (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+  }
   mac_hex12_[12] = '\0';
+}
+
+void DLightCoordinator::SetDeviceIdentity(const char* device_id,
+                                          const char* hw_version) noexcept {
+  if (device_id != nullptr && device_id[0] != '\0') {
+    (void)std::snprintf(device_id_, sizeof(device_id_), "%s", device_id);
+  }
+  if (hw_version != nullptr && hw_version[0] != '\0') {
+    (void)std::snprintf(hw_version_, sizeof(hw_version_), "%s", hw_version);
+  }
 }
 
 void DLightCoordinator::EmitFrame(uint16_t opcode,
@@ -284,23 +310,39 @@ void DLightCoordinator::HandleFrame(const megawin::FrameView& frame,
     }
     case megawin::kOpcodeGetInfo: {
       if (frame.payload_len == 0U) {
-        std::array<uint8_t, 96> info_pl{};
-        // 7-byte header: version 0.2.0, hw 1.2
+        std::array<uint8_t, 128> info_pl{};
+        uint8_t hw_maj = 1U;
+        uint8_t hw_min = 2U;
+        if (hw_version_[0] >= '0' && hw_version_[0] <= '9') {
+          hw_maj = static_cast<uint8_t>(hw_version_[0] - '0');
+          if (hw_version_[1] == '.' && hw_version_[2] >= '0' &&
+              hw_version_[2] <= '9') {
+            hw_min = static_cast<uint8_t>(hw_version_[2] - '0');
+          }
+        }
         const std::array<uint8_t, 7> hdr = {
-            0x01, 0x00, 0x02, 0x00, 0x01, 0x02, 0x00};
+            0x01,
+            kOpenDLightVerMajor,
+            kOpenDLightVerMinor,
+            kOpenDLightVerPatch,
+            hw_maj,
+            hw_min,
+            0x00};
         std::memcpy(info_pl.data(), hdr.data(), hdr.size());
         size_t off = hdr.size();
         auto append_lp = [&](const char* s) {
-          const size_t slen = std::strlen(s);
+          const size_t slen = std::min<size_t>(std::strlen(s), 31U);
           info_pl[off++] = static_cast<uint8_t>(slen);
           std::memcpy(info_pl.data() + off, s, slen);
           off += slen;
         };
+        const char* did =
+            (device_id_[0] != '\0') ? device_id_ : &mac_hex12_[6];
         append_lp("GLAMP001");
         append_lp("OPEN-DLIGHT");
         append_lp("open-dlight");
         append_lp(&mac_hex12_[6]);
-        append_lp("open-dlight-standalone");
+        append_lp(did);
         append_lp(mac_hex12_);
         EmitFrame(megawin::kOpcodeGetInfo,
                   std::span<const uint8_t>(info_pl.data(), off),
@@ -378,17 +420,26 @@ void DLightCoordinator::HandleFrame(const megawin::FrameView& frame,
       if (megawin::DecodeLengthPrefixedPayload(
               std::span<const uint8_t>(frame.payload, frame.payload_len),
               body)) {
-        const uint32_t cmd_id = ParseCommandId(body);
-        char json_out[256]{};
+        char cmd_id[48]{};
+        if (!ExtractJsonStringField(body, "\"commandId\"", cmd_id, sizeof(cmd_id))) {
+          const uint32_t num_id = ParseCommandId(body);
+          (void)std::snprintf(
+              cmd_id, sizeof(cmd_id), "%lu", static_cast<unsigned long>(num_id));
+        }
+        const char* did =
+            (device_id_[0] != '\0') ? device_id_ : "open-dlight-standalone";
+        char json_out[288]{};
         int jlen = 0;
         if (SpanContains(body, "QUERY_DEVICE_STATES")) {
           const auto& st = engine_.state();
           jlen = std::snprintf(
               json_out,
               sizeof(json_out),
-              "{\"commandId\":%lu,\"states\":{\"on\":%s,\"brightness\":%u,"
-              "\"color\":{\"temperatureK\":%u}}}",
-              static_cast<unsigned long>(cmd_id),
+              "{\"commandId\":\"%s\",\"deviceId\":\"%s\",\"status\":\"SUCCESS\","
+              "\"states\":{\"on\":%s,\"brightness\":%u,"
+              "\"color\":{\"temperature\":%u}}}",
+              cmd_id,
+              did,
               st.on ? "true" : "false",
               static_cast<unsigned>(st.brightness_pct),
               static_cast<unsigned>(st.color_temp_kelvin));
@@ -396,12 +447,16 @@ void DLightCoordinator::HandleFrame(const megawin::FrameView& frame,
           jlen = std::snprintf(
               json_out,
               sizeof(json_out),
-              "{\"commandId\":%lu,\"hwVersion\":\"1.2\",\"swVersion\":"
-              "\"open-dlight-0.2.0\",\"model\":\"GLAMP001\"}",
-              static_cast<unsigned long>(cmd_id));
+              "{\"commandId\":\"%s\",\"deviceId\":\"%s\",\"status\":\"SUCCESS\","
+              "\"hwVersion\":\"%s\",\"swVersion\":\"open-dlight-%s\","
+              "\"deviceModel\":\"GLAMP001\",\"model\":\"GLAMP001\"}",
+              cmd_id,
+              did,
+              hw_version_,
+              kOpenDLightVersion);
         }
-        if (jlen > 0) {
-          std::array<uint8_t, 264> prefixed{};
+        if (jlen > 0 && static_cast<size_t>(jlen) < sizeof(json_out)) {
+          std::array<uint8_t, 296> prefixed{};
           const size_t plen = megawin::EncodeLengthPrefixedPayload(
               std::span<const uint8_t>(
                   reinterpret_cast<const uint8_t*>(json_out),
@@ -441,21 +496,24 @@ bool DLightCoordinator::OnMegawinRxBytes(
 }
 
 bool OtaRollbackGuard::ConfirmImage() noexcept {
-  if (!pending_verify_) {
+  if (!pending_verify_.load(std::memory_order_acquire)) {
     return true;
   }
   if (control_ != nullptr && control_->MarkCurrentSlotValid()) {
-    pending_verify_ = false;
+    pending_verify_.store(false, std::memory_order_release);
     return true;
   }
   return false;
 }
 
 bool OtaRollbackGuard::PollElapsed(uint32_t elapsed_ms) noexcept {
-  if (!pending_verify_ || elapsed_ms < deadline_ms_) {
+  if (!pending_verify_.load(std::memory_order_acquire) ||
+      elapsed_ms < deadline_ms_) {
     return false;
   }
-  pending_verify_ = false;
+  if (!pending_verify_.exchange(false, std::memory_order_acq_rel)) {
+    return false;
+  }
   if (control_ != nullptr) {
     return control_->RollbackToPreviousSlotAndReboot();
   }
@@ -496,8 +554,12 @@ size_t HandleGoogleHomeTcpRequest(std::span<const uint8_t> req_json,
                                   const GoogleHomeIdentity& id,
                                   DLightCoordinator& coordinator,
                                   std::span<uint8_t> out_framed,
-                                  bool& out_state_changed) noexcept {
+                                  bool& out_state_changed,
+                                  bool* out_is_update) noexcept {
   out_state_changed = false;
+  if (out_is_update != nullptr) {
+    *out_is_update = false;
+  }
   if (id.device_id[0] == '\0' || out_framed.size() < 64U) {
     return 0U;
   }
@@ -560,7 +622,8 @@ size_t HandleGoogleHomeTcpRequest(std::span<const uint8_t> req_json,
     }
     if (ExtractJsonIntAfterKey(req_json, "\"temperature\"", temp_v)) {
       patch.has_kelvin = true;
-      patch.color_temp_kelvin = static_cast<uint16_t>(temp_v);
+      patch.color_temp_kelvin = static_cast<uint16_t>(
+          std::clamp<uint32_t>(temp_v, lighting::kMinKelvin, lighting::kMaxKelvin));
     }
     const auto& st = coordinator.SetStateFromHost(patch);
     out_state_changed = true;
@@ -575,6 +638,9 @@ size_t HandleGoogleHomeTcpRequest(std::span<const uint8_t> req_json,
         static_cast<unsigned>(st.brightness_pct),
         static_cast<unsigned>(st.color_temp_kelvin));
   } else if (std::strcmp(cmd_type, "UPDATE") == 0) {
+    if (out_is_update != nullptr) {
+      *out_is_update = true;
+    }
     body_len = std::snprintf(
         body_ptr,
         body_cap,
@@ -608,47 +674,57 @@ size_t BuildGed7MdnsResponse(const GoogleHomeIdentity& id,
 
   size_t p = 0U;
   // DNS Header: ID=0, Flags=0x8400 (QR=1, AA=1), QD=0, AN=5, NS=0, AR=0
-  WriteBe16(out_pkt, p, 0x0000U);
-  WriteBe16(out_pkt, p, 0x8400U);
-  WriteBe16(out_pkt, p, 0x0000U);
-  WriteBe16(out_pkt, p, 0x0005U);
-  WriteBe16(out_pkt, p, 0x0000U);
-  WriteBe16(out_pkt, p, 0x0000U);
+  if (!WriteBe16(out_pkt, p, 0x0000U) ||
+      !WriteBe16(out_pkt, p, 0x8400U) ||
+      !WriteBe16(out_pkt, p, 0x0000U) ||
+      !WriteBe16(out_pkt, p, 0x0005U) ||
+      !WriteBe16(out_pkt, p, 0x0000U) ||
+      !WriteBe16(out_pkt, p, 0x0000U)) {
+    return 0U;
+  }
 
   // 1) PTR: _ged7._tcp.local. -> GLAMP_<did>._ged7._tcp.local.
-  if (!WriteDnsLabels(out_pkt, p, {"_ged7", "_tcp", "local"})) return 0U;
-  WriteBe16(out_pkt, p, 12U);      // TYPE PTR
-  WriteBe16(out_pkt, p, 0x0001U);  // CLASS IN
-  WriteBe32(out_pkt, p, 120U);     // TTL 120s
+  if (!WriteDnsLabels(out_pkt, p, {"_ged7", "_tcp", "local"}) ||
+      !WriteBe16(out_pkt, p, 12U) ||      // TYPE PTR
+      !WriteBe16(out_pkt, p, 0x0001U) ||  // CLASS IN
+      !WriteBe32(out_pkt, p, 120U)) {     // TTL 120s
+    return 0U;
+  }
   const size_t ptr_rdlen_pos = p;
-  WriteBe16(out_pkt, p, 0U);
+  if (!WriteBe16(out_pkt, p, 0U)) return 0U;
   const size_t ptr_rdata_start = p;
   if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"})) return 0U;
   size_t tmp_pos = ptr_rdlen_pos;
-  WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - ptr_rdata_start));
+  (void)WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - ptr_rdata_start));
 
   // 2) SRV: GLAMP_<did>._ged7._tcp.local. -> priority=0 weight=0 port=80 GLAMP_<did>.local.
-  if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"})) return 0U;
-  WriteBe16(out_pkt, p, 33U);      // TYPE SRV
-  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
-  WriteBe32(out_pkt, p, 120U);
+  if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"}) ||
+      !WriteBe16(out_pkt, p, 33U) ||      // TYPE SRV
+      !WriteBe16(out_pkt, p, 0x8001U) ||  // CLASS IN + cache-flush
+      !WriteBe32(out_pkt, p, 120U)) {
+    return 0U;
+  }
   const size_t srv_rdlen_pos = p;
-  WriteBe16(out_pkt, p, 0U);
+  if (!WriteBe16(out_pkt, p, 0U)) return 0U;
   const size_t srv_rdata_start = p;
-  WriteBe16(out_pkt, p, 0U);
-  WriteBe16(out_pkt, p, 0U);
-  WriteBe16(out_pkt, p, 80U);
-  if (!WriteDnsLabels(out_pkt, p, {inst, "local"})) return 0U;
+  if (!WriteBe16(out_pkt, p, 0U) ||
+      !WriteBe16(out_pkt, p, 0U) ||
+      !WriteBe16(out_pkt, p, 80U) ||
+      !WriteDnsLabels(out_pkt, p, {inst, "local"})) {
+    return 0U;
+  }
   tmp_pos = srv_rdlen_pos;
-  WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - srv_rdata_start));
+  (void)WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - srv_rdata_start));
 
   // 3) TXT: GLAMP_<did>._ged7._tcp.local. -> HW=..., MAC=..., FW=..., Model=GLAMP001
-  if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"})) return 0U;
-  WriteBe16(out_pkt, p, 16U);      // TYPE TXT
-  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
-  WriteBe32(out_pkt, p, 120U);
+  if (!WriteDnsLabels(out_pkt, p, {inst, "_ged7", "_tcp", "local"}) ||
+      !WriteBe16(out_pkt, p, 16U) ||      // TYPE TXT
+      !WriteBe16(out_pkt, p, 0x8001U) ||  // CLASS IN + cache-flush
+      !WriteBe32(out_pkt, p, 120U)) {
+    return 0U;
+  }
   const size_t txt_rdlen_pos = p;
-  WriteBe16(out_pkt, p, 0U);
+  if (!WriteBe16(out_pkt, p, 0U)) return 0U;
   const size_t txt_rdata_start = p;
   char kv_hw[20]{};
   char kv_mac[24]{};
@@ -667,24 +743,28 @@ size_t BuildGed7MdnsResponse(const GoogleHomeIdentity& id,
     p += klen;
   }
   tmp_pos = txt_rdlen_pos;
-  WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - txt_rdata_start));
+  (void)WriteBe16(out_pkt, tmp_pos, static_cast<uint16_t>(p - txt_rdata_start));
 
   // 4) A: GLAMP_<did>.local. -> ipv4[0..3]
-  if (!WriteDnsLabels(out_pkt, p, {inst, "local"})) return 0U;
-  WriteBe16(out_pkt, p, 1U);       // TYPE A
-  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
-  WriteBe32(out_pkt, p, 120U);
-  WriteBe16(out_pkt, p, 4U);
+  if (!WriteDnsLabels(out_pkt, p, {inst, "local"}) ||
+      !WriteBe16(out_pkt, p, 1U) ||       // TYPE A
+      !WriteBe16(out_pkt, p, 0x8001U) ||  // CLASS IN + cache-flush
+      !WriteBe32(out_pkt, p, 120U) ||
+      !WriteBe16(out_pkt, p, 4U)) {
+    return 0U;
+  }
   if (p + 4U > out_pkt.size()) return 0U;
   std::memcpy(out_pkt.data() + p, id.ipv4, 4U);
   p += 4U;
 
   // 5) A: dlight.local. -> ipv4[0..3] (friendly browser alias)
-  if (!WriteDnsLabels(out_pkt, p, {"dlight", "local"})) return 0U;
-  WriteBe16(out_pkt, p, 1U);       // TYPE A
-  WriteBe16(out_pkt, p, 0x8001U);  // CLASS IN + cache-flush
-  WriteBe32(out_pkt, p, 120U);
-  WriteBe16(out_pkt, p, 4U);
+  if (!WriteDnsLabels(out_pkt, p, {"dlight", "local"}) ||
+      !WriteBe16(out_pkt, p, 1U) ||       // TYPE A
+      !WriteBe16(out_pkt, p, 0x8001U) ||  // CLASS IN + cache-flush
+      !WriteBe32(out_pkt, p, 120U) ||
+      !WriteBe16(out_pkt, p, 4U)) {
+    return 0U;
+  }
   if (p + 4U > out_pkt.size()) return 0U;
   std::memcpy(out_pkt.data() + p, id.ipv4, 4U);
   p += 4U;
@@ -694,7 +774,10 @@ size_t BuildGed7MdnsResponse(const GoogleHomeIdentity& id,
 
 bool IsGed7MdnsQuery(std::span<const uint8_t> pkt,
                      const GoogleHomeIdentity& id) noexcept {
-  if (pkt.size() < 12U) {
+  // RFC 6762 §6: Reject packets shorter than 12B, response packets (QR=1),
+  // or queries with an empty question section (QDCOUNT == 0).
+  if (pkt.size() < 12U || (pkt[2] & 0x80U) != 0U ||
+      (pkt[4] == 0U && pkt[5] == 0U)) {
     return false;
   }
   if (SpanContainsCaseInsensitive(pkt, "_ged7") ||
@@ -749,6 +832,16 @@ void TouchGestureTracker::RecordBrightnessSlide(uint8_t prev_bri,
   } else {
     last_gesture_ = TouchGesture::kSliderUp;
   }
+}
+
+void TouchGestureTracker::RecordKelvinSlide(uint8_t prev_slider,
+                                            uint8_t new_slider) noexcept {
+  if (new_slider == prev_slider) {
+    return;
+  }
+  ++touch_seq_;
+  last_gesture_ =
+      (new_slider > prev_slider) ? TouchGesture::kSliderDown : TouchGesture::kSliderUp;
 }
 
 void TouchGestureTracker::RecordSimulated(TouchGesture g) noexcept {
@@ -827,6 +920,7 @@ Wtc401TouchOutput Wtc401TouchDecoder::Step(
                                     ? static_cast<int>(spi0_byte - last_raw0_)
                                     : static_cast<int>(last_raw0_ - spi0_byte));
         if (diff >= 2) {
+          int_stuck_ms_ = 0U;
           last_raw0_ = spi0_byte;
           const uint32_t clamped = std::min<uint32_t>(spi0_byte, 52U);
           const uint8_t bri = static_cast<uint8_t>(std::clamp<uint32_t>(
@@ -864,6 +958,7 @@ Wtc401TouchOutput Wtc401TouchDecoder::Step(
                                   ? static_cast<int>(spi1_byte - last_raw1_)
                                   : static_cast<int>(last_raw1_ - spi1_byte));
       if (diff >= 2) {
+        int_stuck_ms_ = 0U;
         last_raw1_ = spi1_byte;
         const uint32_t clamped = std::min<uint32_t>(spi1_byte, 52U);
         const uint8_t slider =

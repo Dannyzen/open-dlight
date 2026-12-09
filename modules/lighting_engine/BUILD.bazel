@@ -14,9 +14,9 @@ cc_library(
 
 pw_cc_test(
     name = "lighting_engine_test",
-    srcs = [
-        "lighting_engine_test.cc",
-        "//modules/test_support:unit_test.h",
+    srcs = ["lighting_engine_test.cc"],
+    deps = [
+        ":lighting_engine",
+        "//modules/test_support",
     ],
-    deps = [":lighting_engine"],
 )

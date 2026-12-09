@@ -255,6 +255,8 @@ button.action{
     el.addEventListener('input', scheduleSliderSend);
     el.addEventListener('change', () => { dragging = false; scheduleSliderSend(); });
   }
+  window.addEventListener('pointerup', () => { dragging = false; });
+  window.addEventListener('pointercancel', () => { dragging = false; });
 
   document.querySelectorAll('button.pill').forEach(btn => {
     btn.addEventListener('click', () => {
@@ -270,7 +272,8 @@ button.action{
         headers: {'Content-Type': 'application/json'},
         body: JSON.stringify({enabled: $('presEn').checked, phone_ip: $('phoneIp').value.trim()})
       });
-      if (r.ok) $('toast').textContent = 'Saved Sit-to-Wake settings';
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      $('toast').textContent = 'Saved Sit-to-Wake settings';
       refresh();
     } catch (e) {
       $('toast').textContent = 'Save failed: ' + e.message;

@@ -3,11 +3,12 @@
 
 use core::ptr;
 use dlight_pw_kernel_core::engine::{
-    HardwarePwmFrame, KernelLightEngine, WaveformKind, MAX_COMBINED_PERMILLE, MAX_LEDC_10BIT,
-    MIN_KELVIN,
+    HardwarePwmFrame, KernelLightEngine, MAX_COMBINED_PERMILLE, MAX_LEDC_10BIT, MIN_KELVIN,
+    WaveformKind,
 };
 use dlight_pw_kernel_core::ffi::{
-    dlight_rust_engine_init, dlight_rust_engine_set_steady, dlight_rust_engine_start_waveform,
+    OPAQUE_STORAGE_ALIGN, OPAQUE_STORAGE_BYTES, dlight_rust_engine_align, dlight_rust_engine_init,
+    dlight_rust_engine_set_steady, dlight_rust_engine_size, dlight_rust_engine_start_waveform,
     dlight_rust_engine_tick,
 };
 use dlight_pw_kernel_core::scheduler::{KernelScheduler, Priority};
@@ -106,12 +107,18 @@ fn continuous_breathe_candle_sunrise_and_pomodoro_shift_channels_smoothly() {
         assert!(c.warm_permille + c.cool_permille <= MAX_COMBINED_PERMILLE);
     }
 
-    // Pomodoro warm-down shifts from 5600K crisp focus toward 2700K warm rest across 1 cycle.
+    // Pomodoro warm-down shifts from 5600K crisp focus toward 2700K warm rest across 1 cycle
+    // and lands steadily on the warm target upon completion.
     let p_start = eng.start_waveform(WaveformKind::PomodoroWarmdown, 2700, 75, 10_000, 1);
     assert!(p_start.color_temp_kelvin >= 5200);
     let p_mid = eng.tick(5_000);
     assert!(p_mid.color_temp_kelvin < p_start.color_temp_kelvin);
     assert!(p_mid.color_temp_kelvin > 3000);
+    let p_done = eng.tick(5_000);
+    assert_eq!(p_done.active_waveform, WaveformKind::None);
+    assert!(p_done.on);
+    assert_eq!(p_done.color_temp_kelvin, 2700);
+    assert_eq!(p_done.brightness_pct, 75);
 
     // Sunrise ramps from OFF/amber to steady ON morning daylight (5200K @ 85%).
     let _ = eng.set_steady_state(Some(false), Some(10), Some(2600));
@@ -151,10 +158,19 @@ fn fixed_slot_pw_kernel_scheduler_orders_by_deadline_then_priority() {
     assert_eq!(sched.run_count(high_periodic), 2);
     assert_eq!(sched.run_count(low_periodic), 2);
     assert!(sched.cancel(low_periodic));
+
+    // Spawning a new task into a freed slot must not allow a stale TaskId handle to cancel it!
+    let replacement = sched
+        .spawn_periodic(Priority(30), 20, 20)
+        .expect("recycled slot 0 available");
+    assert!(!sched.cancel(low_periodic));
+    assert!(sched.cancel(replacement));
 }
 
 #[test]
 fn c_abi_ffi_surface_rejects_null_and_drives_waveforms() {
+    assert!(dlight_rust_engine_size() <= OPAQUE_STORAGE_BYTES);
+    assert!(dlight_rust_engine_align() <= OPAQUE_STORAGE_ALIGN);
     let mut eng = KernelLightEngine::new();
     let mut frame = eng.current_frame();
     let mut wf_frame: HardwarePwmFrame = frame;

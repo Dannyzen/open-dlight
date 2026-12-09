@@ -28,7 +28,7 @@ struct ComputedState {
   bool on = false;
   uint8_t brightness_pct = 50;
   uint16_t color_temp_kelvin = 4000;
-  uint8_t slider_0_100 = 41;
+  uint8_t slider_0_100 = 59;
   uint16_t warm_pwm_permille = 0;
   uint16_t cool_pwm_permille = 0;
   uint16_t ledc_warm_10bit = 0;

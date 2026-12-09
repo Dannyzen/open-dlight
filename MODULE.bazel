@@ -5,31 +5,31 @@
 
 module(
     name = "open_dlight",
-    version = "0.5.2",
+    version = "0.5.3",
 )
 
-bazel_dep(name = "bazel_skylib", version = "1.9.0")
+bazel_dep(name = "bazel_skylib", version = "1.9.2")
 bazel_dep(name = "freertos", version = "11.3.2")
 bazel_dep(name = "nanopb", version = "0.4.9.1.bcr.3", repo_name = "com_github_nanopb_nanopb")
 bazel_dep(name = "pigweed")
 bazel_dep(name = "platforms", version = "1.1.0")
-bazel_dep(name = "rules_cc", version = "0.2.22")
+bazel_dep(name = "rules_cc", version = "0.2.29")
 bazel_dep(name = "rules_platform", version = "0.1.0")
-bazel_dep(name = "rules_python", version = "2.4.6")
+bazel_dep(name = "rules_python", version = "2.5.2")
 bazel_dep(name = "protobuf", version = "36.2", repo_name = "com_google_protobuf")
 
 bazel_dep(name = "hedron_compile_commands", dev_dependency = True)
 
 archive_override(
     module_name = "hedron_compile_commands",
-    integrity = "sha256-twHI8300PvX9eTiGi14d5+qtNaJ1xF0jW/6SSg1D738=",
-    strip_prefix = "bazel-compile-commands-extractor-163521345aa6366fd1ed801b989b668b5c806f69",
-    urls = ["https://github.com/chadnorvell/bazel-compile-commands-extractor/archive/163521345aa6366fd1ed801b989b668b5c806f69.tar.gz"],
+    integrity = "sha256-8BY2WFw/thx8LcdN9REhfNWtFkJ1KKszvHa7NFNfEKE=",
+    strip_prefix = "bazel-compile-commands-extractor-a14ad3a64e7bf398ab48105aaa0348e032ac87f8",
+    urls = ["https://github.com/chadnorvell/bazel-compile-commands-extractor/archive/a14ad3a64e7bf398ab48105aaa0348e032ac87f8.tar.gz"],
 )
 
 git_override(
     module_name = "pigweed",
-    commit = "e9bc2d66d92d572afbce9c9fc8b3aca515e18dca",
+    commit = "e454baefcbfc6f0572e287b1a54cbe90ce7006ea",
     remote = "https://pigweed.googlesource.com/pigweed/pigweed",
 )
 

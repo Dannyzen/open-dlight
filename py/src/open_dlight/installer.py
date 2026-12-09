@@ -436,7 +436,7 @@ def extract_factory_device_id(backup_or_flash_path: Path) -> str:
     part_bytes = flash_bytes[0x340000:0x346000]
     for page_off in range(0, len(part_bytes), 4096):
         page = part_bytes[page_off : page_off + 4096]
-        if len(page) < 4096 or page[:4] == b"\xff\xff\xff\xff":
+        if len(page) < 4096 or page[:4] not in (b"\xfe\xff\xff\xff", b"\xfc\xff\xff\xff"):
             continue
         bitmap = page[32:64]
         i = 0
@@ -444,7 +444,7 @@ def extract_factory_device_id(backup_or_flash_path: Path) -> str:
             state = (bitmap[i // 4] >> ((i % 4) * 2)) & 0x3
             ent = page[64 + i * 32 : 64 + (i + 1) * 32]
             span = max(1, ent[2])
-            if state == 0x2 and ent[0] != 0 and ent[1] in (0x21, 0x42):
+            if state == 0x2 and ent[0] != 0 and ent[1] in (0x21, 0x41, 0x42):
                 key = ent[8:24].split(b"\x00", 1)[0].decode("ascii", errors="replace")
                 if key == "GL_DID":
                     dlen = struct.unpack_from("<H", ent, 24)[0]
@@ -569,4 +569,10 @@ def push_wifi_ota_tcp3333(
             }
             for r in srv.requests_seen
         ]
+        ota_url = srv.ota_url
+    if not hits:
+        raise RuntimeError(
+            f"Lamp at {host} ACKed TCP :3333 UPDATE but never connected back to {ota_url} "
+            "(check IoT VLAN isolation or host firewall)"
+        )
     return {"lan_ack": ack, "ota_http_hits": hits}

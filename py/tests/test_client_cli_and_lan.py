@@ -122,10 +122,28 @@ def _make_mock_lamp() -> MockHIDBackend:
                     "status": "SUCCESS" if req.get("ssid") else "FAILED",
                 }
             elif ctype == "UPDATE":
+                url_str = str(req.get("url") or "")
+                if url_str.startswith("http://127.0.0.1:"):
+                    import http.client
+                    from urllib.parse import urlparse
+
+                    parsed_u = urlparse(url_str)
+                    hc = http.client.HTTPConnection(
+                        parsed_u.hostname or "127.0.0.1", parsed_u.port or 80, timeout=1.0
+                    )
+                    try:
+                        hc.request(
+                            "GET",
+                            parsed_u.path or "/",
+                            headers={"User-Agent": "ESP32 HTTP Client/1.0"},
+                        )
+                        _ = hc.getresponse().read()
+                    finally:
+                        hc.close()
                 resp = {
                     "commandId": req["commandId"],
                     "deviceId": "FAKETOK1",
-                    "status": "SUCCESS" if req.get("url") else "FAILED",
+                    "status": "SUCCESS" if url_str else "FAILED",
                     "swVersion": "3.0.4",
                 }
             if resp is not None:
@@ -211,6 +229,8 @@ def test_usb_client_off_safe_staging_and_cli_commands(
     mon_out = capsys.readouterr().out
     assert "TOUCH" in mon_out
     assert "ESP32 hello" in mon_out
+    assert main(["monitor", "--duration", "0.02", "--raw-chunks"], hid_backend=mock) == 0
+    _ = capsys.readouterr()
 
     # Test analyze-dump CLI subcommand
     dump_file = tmp_path / "fake.bin"
@@ -437,6 +457,20 @@ def test_circadian_and_lan_tcp_codec() -> None:
             main(
                 ["lan-info", "--host", "127.0.0.1", "--port", str(tport)],
                 hid_backend=mock_for_lan,
+            )
+            == 0
+        )
+        assert (
+            main(
+                [
+                    "lan-info",
+                    "--host",
+                    "127.0.0.1",
+                    "--port",
+                    str(tport),
+                    "--device-id",
+                    "FAKETOK1",
+                ]
             )
             == 0
         )

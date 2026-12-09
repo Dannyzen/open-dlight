@@ -19,9 +19,9 @@ cc_library(
 
 pw_cc_test(
     name = "rpc_service_test",
-    srcs = [
-        "rpc_service_test.cc",
-        "//modules/test_support:unit_test.h",
+    srcs = ["rpc_service_test.cc"],
+    deps = [
+        ":rpc_service",
+        "//modules/test_support",
     ],
-    deps = [":rpc_service"],
 )
