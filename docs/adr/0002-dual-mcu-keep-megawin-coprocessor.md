@@ -13,7 +13,7 @@ Cross-referencing the official **Megawin `MG84FL54BD` 113-page A4 Datasheet**, *
 
 2. **Shielded `ESP32` Module (`ESP-IDF`, `ESP32 HTTP Client/1.0`, `MAC OUI 50:D2:13`):**
    - Verified live via `open-dlight usb-ota-probe` (`User-Agent: ESP32 HTTP Client/1.0`) and `0x0752` (`esp_restart()` -> `seq` resets to `0x01` in `1.74s` -> Wi-Fi DHCP IP on `0x0742` in `~4.9s`).
-   - Owns **all** application logic: `0x55AA` UART framing, hardware capacitive touch (`TOUCH0..9`), the **`35 × 100` 16-bit Warm/Cool `LEDC` PWM LUTs (`14,000 B`)**, mDNS (`_ged7._tcp.local.:80`), `TCP :3333`, `UDP :9478`, local HTTP `:80`, and Dual-OTA (`ota_0` / `ota_1`).
+   - Owns **all** application logic: `0x55AA` UART framing, external capacitive touch controllers (`WTC401` SPI on `hw_rev 1.2` / `TK18` I²C on `hw_rev 1.3`), the **`35 × 100` 16-bit Warm/Cool `LEDC` PWM LUTs (`14,000 B`)**, mDNS (`_ged7._tcp.local.:80`), `TCP :3333`, `UDP :9478`, local HTTP `:80`, and Dual-OTA (`ota_0` / `ota_1`).
 
 ## Decision
 1. Leave the stock `MG84FL54BD` (`EasyPOD_UART`) untouched and hard-block Report ID `0x40` in every Python and WebHID transport.

@@ -6,6 +6,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -33,7 +34,14 @@ typedef struct DLightHardwarePwmFrame {
   uint8_t active_waveform;
 } DLightHardwarePwmFrame;
 
-typedef struct DLightKernelLightEngineOpaque DLightKernelLightEngineOpaque;
+// Compile-time verified 64-byte, 8-byte-aligned opaque storage so C/C++ callers
+// can safely allocate `DLightKernelLightEngineOpaque` on the stack or in `.bss`.
+typedef struct DLightKernelLightEngineOpaque {
+  uint64_t _opaque[8];
+} DLightKernelLightEngineOpaque;
+
+size_t dlight_rust_engine_size(void);
+size_t dlight_rust_engine_align(void);
 
 bool dlight_rust_engine_init(DLightKernelLightEngineOpaque* out_engine);
 

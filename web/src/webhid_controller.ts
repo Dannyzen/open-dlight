@@ -74,8 +74,13 @@ export class DLightWebHidController {
   private readonly logListeners: Array<(text: string) => void> = [];
   private cachedLocalId: string | null = null;
   private seq = 1;
+  private readonly reportPaceMs: number;
 
-  public constructor(private readonly port: WebHidPortLike) {
+  public constructor(
+    private readonly port: WebHidPortLike,
+    options?: { reportPaceMs?: number },
+  ) {
+    this.reportPaceMs = Math.max(0, options?.reportPaceMs ?? 0);
     this.port.onInputReport((reportId, data) => {
       if (reportId < 1 || reportId > 0x3f) return;
       const slice = data.subarray(0, Math.min(reportId, data.length));
@@ -158,30 +163,44 @@ export class DLightWebHidController {
       this.waiters.push(waiter);
     });
 
-    for (const r of packHidOutputReports(frame)) {
+    const reports = packHidOutputReports(frame);
+    for (let i = 0; i < reports.length; i++) {
+      const r = reports[i];
+      if (!r) continue;
       assertSafeHidOutputReportId(r.reportId);
       await this.port.sendReport(r.reportId, r.payload);
+      if (this.reportPaceMs > 0 && i + 1 < reports.length) {
+        await new Promise<void>((res) => setTimeout(res, this.reportPaceMs));
+      }
     }
     return responsePromise;
   }
 
-  public async getDeviceInfo(): Promise<DeviceInfoPayload> {
-    const frame = await this.request(OPCODE_GET_INFO, new Uint8Array(), OPCODE_GET_INFO);
+  public async getDeviceInfo(timeoutMs = 4000): Promise<DeviceInfoPayload> {
+    const frame = await this.request(
+      OPCODE_GET_INFO,
+      new Uint8Array(),
+      OPCODE_GET_INFO,
+      true,
+      undefined,
+      timeoutMs,
+    );
     this.cachedLocalId = extractLocalDeviceId(frame.payload);
     return parseDeviceInfo(frame.payload);
   }
 
-  private async resolveLocalId(): Promise<string> {
+  private async resolveLocalId(timeoutMs = 4000): Promise<string> {
     if (this.cachedLocalId !== null) return this.cachedLocalId;
-    await this.getDeviceInfo();
+    await this.getDeviceInfo(timeoutMs);
     return this.cachedLocalId ?? "";
   }
 
   public async sendEsp32Json(
     commandType: string,
     extra: Record<string, unknown> = {},
+    timeoutMs = 4000,
   ): Promise<Record<string, unknown>> {
-    const localId = await this.resolveLocalId();
+    const localId = await this.resolveLocalId(timeoutMs);
     const commandId = `${String(Date.now())}_${String(this.seq)}`;
     const payload = encodeUsbJsonPayload({
       commandId,
@@ -205,12 +224,23 @@ export class DLightWebHidController {
           return false;
         }
       },
+      timeoutMs,
     );
     return JSON.parse(decodeUsbJsonOrLog(replyFrame.payload)) as Record<string, unknown>;
   }
 
   public async queryEsp32Info(): Promise<Record<string, unknown>> {
     return this.sendEsp32Json("QUERY_DEVICE_INFO", { commands: [] });
+  }
+
+  public async tryQueryEsp32Info(
+    timeoutMs = 2000,
+  ): Promise<Record<string, unknown> | null> {
+    try {
+      return await this.sendEsp32Json("QUERY_DEVICE_INFO", { commands: [] }, timeoutMs);
+    } catch {
+      return null;
+    }
   }
 
   public async provisionWifiOverUsb(

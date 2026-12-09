@@ -104,6 +104,27 @@ TEST(MegawinCodecTest, LengthPrefixedEsp32TunnelPayloadsRoundTripAndFailClosed) 
   EXPECT_EQ(EncodeLengthPrefixedPayload(kJson, tiny), static_cast<size_t>(0));
   EXPECT_FALSE(DecodeLengthPrefixedPayload(
       std::span<const uint8_t>(encoded.data(), 3), body));
+
+  // Verify 1024-byte tail parity with Python/TypeScript codecs (600-byte payload).
+  std::array<uint8_t, 600> large_pl{};
+  large_pl.fill(0x41U);
+  std::array<uint8_t, 1040> large_out{};
+  const size_t large_n = EncodeFrame(kOpcodeSendEsp32Json, large_pl, 0x77, large_out);
+  EXPECT_EQ(large_n, static_cast<size_t>(609));
+  if (large_n > 0U) {
+    StreamDecoder dec;
+    FrameView fv{};
+    for (size_t i = 0; i < large_n - 1U; ++i) {
+      EXPECT_FALSE(dec.PushByte(large_out[i], fv));
+    }
+    EXPECT_TRUE(dec.PushByte(large_out[large_n - 1U], fv));
+    EXPECT_TRUE(fv.crc_valid);
+    EXPECT_EQ(fv.payload_len, static_cast<size_t>(600));
+  }
+  std::array<uint8_t, 1020> over_pl{};
+  std::array<uint8_t, 1040> over_out{};
+  EXPECT_EQ(EncodeFrame(kOpcodeSendEsp32Json, over_pl, 0x78, over_out),
+            static_cast<size_t>(0));
 }
 
 }  // namespace

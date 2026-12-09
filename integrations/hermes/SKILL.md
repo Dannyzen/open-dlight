@@ -53,12 +53,12 @@ Add `open-dlight mcp` to Antigravity, Gemini CLI, Claude Code, Cursor, or Hermes
 Run from `<repo-root>/py`:
 
 ```sh
-# Query identity & current state (USB HID or --host <lamp-lan-ip> over HTTP :3380):
-uv run open-dlight info --json
-uv run open-dlight state --json
+# Query identity & current state (USB HID by default, or --host <lamp-lan-ip> over HTTP :3380):
+uv run open-dlight info --host <lamp-lan-ip> --json
+uv run open-dlight state --host <lamp-lan-ip> --json
 
 # Smooth Kelvin spectrum roll & physical Tap-to-Approve gate:
-uv run open-dlight roll --host <lamp-lan-ip> --start-kelvin 2600 --end-kelvin 6000 --duration-s 10 --json
+uv run open-dlight roll --host <lamp-lan-ip> --start-kelvin 2600 --end-kelvin 6000 --duration 10 --json
 uv run open-dlight wait-touch --host <lamp-lan-ip> --timeout 60 --json
 
 # Enable zero-app Android Wi-Fi + BLE sit-to-wake presence:

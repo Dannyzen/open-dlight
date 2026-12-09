@@ -71,6 +71,8 @@ class MacIOKitHIDBackend:
         cf.CFRunLoopRunInMode.restype = c_int32
         cf.CFRunLoopStop.argtypes = [c_void_p]
         cf.CFRunLoopStop.restype = None
+        cf.CFRelease.argtypes = [c_void_p]
+        cf.CFRelease.restype = None
 
         self._key_cb = c_void_p.in_dll(cf, "kCFTypeDictionaryKeyCallBacks")
         self._val_cb = c_void_p.in_dll(cf, "kCFTypeDictionaryValueCallBacks")
@@ -94,6 +96,8 @@ class MacIOKitHIDBackend:
         iokit.IOHIDManagerSetDeviceMatching.restype = None
         iokit.IOHIDManagerScheduleWithRunLoop.argtypes = [c_void_p, c_void_p, c_void_p]
         iokit.IOHIDManagerScheduleWithRunLoop.restype = None
+        iokit.IOHIDManagerUnscheduleFromRunLoop.argtypes = [c_void_p, c_void_p, c_void_p]
+        iokit.IOHIDManagerUnscheduleFromRunLoop.restype = None
         iokit.IOHIDManagerRegisterDeviceRemovalCallback.argtypes = [
             c_void_p,
             self._DeviceCallback,
@@ -124,6 +128,9 @@ class MacIOKitHIDBackend:
         iokit.IOHIDDeviceSetReport.restype = c_int32
 
     def __enter__(self) -> Self:
+        self.disconnected = False
+        self._dev = None
+
         def cfstr(text: str) -> c_void_p:
             ptr: c_void_p = self._cf.CFStringCreateWithCString(
                 None, text.encode("utf-8"), K_CF_STRING_ENCODING_UTF8
@@ -149,12 +156,18 @@ class MacIOKitHIDBackend:
         matching: c_void_p = self._cf.CFDictionaryCreate(
             None, keys, vals, 2, byref(self._key_cb), byref(self._val_cb)
         )
+        for ref in (keys[0], keys[1], vals[0], vals[1]):
+            if ref:
+                self._cf.CFRelease(ref)
         if not matching:
+            self._cf.CFRelease(mgr)
+            self._mgr = None
             raise RuntimeError("CFDictionaryCreate returned NULL")
 
         run_loop: c_void_p = self._cf.CFRunLoopGetCurrent()
         self._run_loop = run_loop
         self._iokit.IOHIDManagerSetDeviceMatching(mgr, matching)
+        self._cf.CFRelease(matching)
         self._iokit.IOHIDManagerScheduleWithRunLoop(mgr, run_loop, self._default_mode)
 
         @self._DeviceCallback  # type: ignore[untyped-decorator]
@@ -177,13 +190,18 @@ class MacIOKitHIDBackend:
         dev_set: c_void_p = self._iokit.IOHIDManagerCopyDevices(mgr)
         count: int = self._cf.CFSetGetCount(dev_set) if dev_set else 0
         if not dev_set or count == 0:
+            if dev_set:
+                self._cf.CFRelease(dev_set)
+            self._iokit.IOHIDManagerUnscheduleFromRunLoop(mgr, run_loop, self._default_mode)
             self._iokit.IOHIDManagerClose(mgr, K_IOHID_OPTIONS_TYPE_NONE)
+            self._cf.CFRelease(mgr)
             self._mgr = None
             raise FileNotFoundError("Google dLight (0x18d1:0x800b) not found on USB.")
 
         devs = (c_void_p * count)()
         self._cf.CFSetGetValues(dev_set, devs)
         self._dev = devs[0]
+        self._cf.CFRelease(dev_set)
 
         @self._ReportCallback  # type: ignore[untyped-decorator]
         def on_report(
@@ -213,8 +231,15 @@ class MacIOKitHIDBackend:
 
     def __exit__(self, *_exc: object) -> None:
         if self._mgr is not None:
+            if self._run_loop is not None:
+                self._iokit.IOHIDManagerUnscheduleFromRunLoop(
+                    self._mgr, self._run_loop, self._default_mode
+                )
             self._iokit.IOHIDManagerClose(self._mgr, K_IOHID_OPTIONS_TYPE_NONE)
+            self._cf.CFRelease(self._mgr)
             self._mgr = None
+        self._dev = None
+        self._run_loop = None
 
     def stop(self) -> None:
         if self._run_loop is not None:

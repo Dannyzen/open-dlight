@@ -9,9 +9,39 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .mcp_server import AgentLampDriver
+
+_WINDOWS_TZ_TO_IANA: dict[str, str] = {
+    "UTC": "UTC",
+    "Coordinated Universal Time": "UTC",
+    "Eastern Standard Time": "America/New_York",
+    "Central Standard Time": "America/Chicago",
+    "Mountain Standard Time": "America/Denver",
+    "US Mountain Standard Time": "America/Phoenix",
+    "Pacific Standard Time": "America/Los_Angeles",
+    "GMT Standard Time": "Europe/London",
+    "W. Europe Standard Time": "Europe/Berlin",
+    "Romance Standard Time": "Europe/Paris",
+    "Central European Standard Time": "Europe/Warsaw",
+    "India Standard Time": "Asia/Kolkata",
+    "China Standard Time": "Asia/Shanghai",
+    "Singapore Standard Time": "Asia/Singapore",
+    "Tokyo Standard Time": "Asia/Tokyo",
+    "AUS Eastern Standard Time": "Australia/Sydney",
+}
+
+
+def _resolve_tz(raw_name: str) -> ZoneInfo | None:
+    cleaned = raw_name.strip().strip('"').strip("'")
+    if not cleaned:
+        return None
+    iana = _WINDOWS_TZ_TO_IANA.get(cleaned, cleaned)
+    try:
+        return ZoneInfo(iana)
+    except (ZoneInfoNotFoundError, KeyError, ValueError):
+        return None
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,15 +65,15 @@ def _unfold_ics_lines(ics_text: str) -> list[str]:
 
 
 def _parse_ics_dtstart(prop_params: str, raw_val: str) -> datetime | None:
-    # Skip all-day events (`VALUE=DATE` or 8-digit YYYYMMDD)
-    if "VALUE=DATE" in prop_params.upper() or "T" not in raw_val:
+    # Skip all-day events (`VALUE=DATE` exact token or 8-digit YYYYMMDD; allow `VALUE=DATE-TIME`)
+    tokens = [tok.strip() for tok in prop_params.split(";") if tok.strip()]
+    if any(tok.upper() == "VALUE=DATE" for tok in tokens) or "T" not in raw_val:
         return None
 
     tz: ZoneInfo | None = None
-    for token in prop_params.split(";"):
+    for token in tokens:
         if token.upper().startswith("TZID="):
-            tz_name = token.split("=", 1)[1].strip()
-            tz = ZoneInfo(tz_name)
+            tz = _resolve_tz(token.split("=", 1)[1])
             break
 
     clean = raw_val.strip()
@@ -130,8 +160,11 @@ def parse_json_events(items: list[dict[str, Any]]) -> list[CalendarEvent]:
         summary = str(item.get("subject") or item.get("summary") or "Meeting")
         start_field = item.get("start")
         raw_dt = ""
+        start_tz: ZoneInfo | None = None
         if isinstance(start_field, dict):
             raw_dt = str(start_field.get("dateTime") or "")
+            if start_field.get("timeZone"):
+                start_tz = _resolve_tz(str(start_field["timeZone"]))
         elif isinstance(start_field, str):
             raw_dt = start_field
         if not uid or not raw_dt or "T" not in raw_dt:
@@ -139,7 +172,7 @@ def parse_json_events(items: list[dict[str, Any]]) -> list[CalendarEvent]:
         iso_norm = raw_dt.replace("Z", "+00:00")
         dt = datetime.fromisoformat(iso_norm)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=UTC)
+            dt = dt.replace(tzinfo=start_tz if start_tz is not None else UTC)
         out.append(CalendarEvent(uid=uid, summary=summary, start_utc=dt.astimezone(UTC)))
     return out
 

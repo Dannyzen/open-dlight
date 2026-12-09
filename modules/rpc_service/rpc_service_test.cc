@@ -5,6 +5,7 @@
 
 #include <array>
 #include <cstring>
+#include <string>
 #include <vector>
 
 #include "modules/test_support/unit_test.h"
@@ -241,10 +242,20 @@ TEST(RpcServiceTest, GoogleHomeLocalSdkUdpTcpAndMdnsBridge) {
   EXPECT_EQ(declared_len + 4U, static_cast<uint32_t>(exec_n));
 
   // 3. RFC 6762 mDNS response & case-insensitive query matching (glamp_* + dlight.local)
+  // Undersized 256..280-byte buffers must fail closed (0U) without OOB writes!
+  std::vector<uint8_t> tight_256(256U, 0U);
+  std::vector<uint8_t> tight_280(280U, 0U);
+  GoogleHomeIdentity id7 = id;
+  std::snprintf(id7.device_id, sizeof(id7.device_id), "FAKEDID");
+  EXPECT_EQ(BuildGed7MdnsResponse(id7, tight_256), static_cast<size_t>(0));
+  EXPECT_EQ(BuildGed7MdnsResponse(id, tight_256), static_cast<size_t>(0));
+  EXPECT_EQ(BuildGed7MdnsResponse(id, tight_280), static_cast<size_t>(0));
+
   std::array<uint8_t, 512> mdns_pkt{};
   const size_t mdns_n = BuildGed7MdnsResponse(id, mdns_pkt);
   EXPECT_TRUE(mdns_n > 100U);
-  EXPECT_TRUE(IsGed7MdnsQuery(
+  // RFC 6762 §6: mDNS response packets (QR=1) must NEVER be treated as queries!
+  EXPECT_FALSE(IsGed7MdnsQuery(
       std::span<const uint8_t>(mdns_pkt.data(), mdns_n), id));
   constexpr const char kLowerHostQuery[] =
       "\x00\x00\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00"
@@ -443,6 +454,97 @@ TEST(RpcServiceTest, Wtc401TouchDecoderLongUptimeAndFastTapResilience) {
   (void)coord.NotifyLocalTouchState(
       boundary_tap.on, boundary_tap.slider_0_100, boundary_tap.brightness_pct);
   EXPECT_FALSE(coord.state().on);
+
+  // 4. Operational regressions: string commandId 0x0741 parity, TCP Kelvin
+  // overflow clamping, Presence disable/re-enable reset, and 11s active drag.
+  {
+    CaptureSink jsink;
+    DLightCoordinator jcoord(&jsink);
+    constexpr const char* kStrQuery =
+        "{\"commandId\":\"1700_a1b2\",\"commandType\":\"QUERY_DEVICE_STATES\"}";
+    std::array<uint8_t, 96> jpref{};
+    const size_t plen = megawin::EncodeLengthPrefixedPayload(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kStrQuery),
+            std::strlen(kStrQuery)),
+        jpref);
+    std::array<uint8_t, 128> jfrm{};
+    const size_t fn = megawin::EncodeFrame(
+        megawin::kOpcodeSendEsp32Json,
+        std::span<const uint8_t>(jpref.data(), plen),
+        0x51,
+        jfrm);
+    (void)jcoord.OnMegawinRxBytes(std::span<const uint8_t>(jfrm.data(), fn));
+    megawin::StreamDecoder dec;
+    megawin::FrameView fv{};
+    bool got_frame = false;
+    for (uint8_t b : jsink.sent) {
+      if (dec.PushByte(b, fv)) {
+        got_frame = true;
+      }
+    }
+    EXPECT_TRUE(got_frame);
+    std::span<const uint8_t> reply_json{};
+    EXPECT_TRUE(megawin::DecodeLengthPrefixedPayload(
+        std::span<const uint8_t>(fv.payload, fv.payload_len), reply_json));
+    const std::string reply_s(
+        reinterpret_cast<const char*>(reply_json.data()), reply_json.size());
+    EXPECT_TRUE(reply_s.find("\"commandId\":\"1700_a1b2\"") != std::string::npos);
+    EXPECT_TRUE(reply_s.find("\"status\":\"SUCCESS\"") != std::string::npos);
+    EXPECT_TRUE(reply_s.find("\"temperature\":4000") != std::string::npos);
+
+    GoogleHomeIdentity gh_id{};
+    std::snprintf(gh_id.device_id, sizeof(gh_id.device_id), "FAKEDID1");
+    std::array<uint8_t, 384> gh_out{};
+    bool gh_changed = false;
+    constexpr const char* kHugeKelvin =
+        "{\"commandId\":\"c2\",\"deviceId\":\"FAKEDID1\",\"commandType\":\"EXECUTE\","
+        "\"commands\":[{\"color\":{\"temperature\":70000}}]}";
+    const size_t ghn = HandleGoogleHomeTcpRequest(
+        std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t*>(kHugeKelvin),
+            std::strlen(kHugeKelvin)),
+        gh_id,
+        jcoord,
+        gh_out,
+        gh_changed);
+    EXPECT_TRUE(ghn > 0U);
+    EXPECT_EQ(jcoord.state().color_temp_kelvin, static_cast<uint16_t>(6000));
+
+    PresenceAutoWakeEngine pres;
+    PresenceConfig pcfg{};
+    pcfg.enabled = true;
+    pcfg.auto_off_timeout_ms = 10000U;
+    pres.Configure(pcfg);
+    (void)pres.ObserveSignal(1000, -55, /*lamp_currently_on=*/false);
+    EXPECT_TRUE(pres.is_present());
+    pcfg.enabled = false;
+    pres.Configure(pcfg);
+    EXPECT_FALSE(pres.is_present());
+    pcfg.enabled = true;
+    pres.Configure(pcfg);
+    EXPECT_EQ(pres.PollIdle(30000, /*lamp_currently_on=*/true),
+              PresenceAction::kNone);
+  }
+
+  for (int i = 0; i < 20; ++i) {
+    (void)wtc.Step(25, false, 0xFF, false, 0xFF, coord.state());
+  }
+  const auto wake_tap = wtc.Step(25, true, 0x81, false, 0xFF, coord.state());
+  (void)coord.NotifyLocalTouchState(
+      wake_tap.on, wake_tap.slider_0_100, wake_tap.brightness_pct);
+  for (int i = 0; i < 20; ++i) {
+    (void)wtc.Step(25, false, 0xFF, false, 0xFF, coord.state());
+  }
+  for (int i = 0; i < 450; ++i) {
+    const uint8_t pos = static_cast<uint8_t>(10 + ((i % 10) * 3));
+    const auto drag = wtc.Step(25, true, pos, false, 0xFF, coord.state());
+    EXPECT_FALSE(drag.needs_reinit);
+    if (drag.has_update) {
+      (void)coord.NotifyLocalTouchState(
+          drag.on, drag.slider_0_100, drag.brightness_pct);
+    }
+  }
 }
 
 }  // namespace

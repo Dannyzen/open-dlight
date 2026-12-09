@@ -1,7 +1,7 @@
 // Copyright 2026 The open-dlight Authors
 // SPDX-License-Identifier: Apache-2.0
 //
-// Standalone Pigweed Firmware v0.3.0 for Google dLight (`Model GED7` / `GLAMP001`).
+// Standalone Pigweed Firmware v0.5.3 for Google dLight (`Model GED7` / `GLAMP001`).
 // - Dual-OTA (`ota_0` / `ota_1`) safe: preserves stock `nvs` & `factory_nvs`
 //   100% read-only (`WIFI_STORAGE_RAM`), plus physical 3s `GPIO 13` pinhole
 //   rollback and `POST /api/rollback`.
@@ -15,6 +15,7 @@
 //     Nest speaker discovery, and `TCP :3333` (`QUERY_DEVICE_INFO`,
 //     `QUERY_DEVICE_STATES`, `EXECUTE`, `UPDATE`) alongside Pigweed `:3380`!
 
+#include <atomic>
 #include <cstdint>
 
 #include "modules/rpc_service/rpc_service.h"
@@ -116,8 +117,11 @@ const char* g_hw_rev_str = "qemu";
 rpc::GoogleHomeIdentity g_gh_identity{};
 rpc::TouchGestureTracker g_touch_tracker{};
 rpc::PresenceAutoWakeEngine g_presence_engine{};
+std::atomic<bool> g_presence_enabled{false};
+std::atomic<bool> g_ota_in_progress{false};
+std::atomic<uint32_t> g_ipv4_raw{0U};
 volatile uint32_t g_ble_adv_seen_count = 0U;
-volatile bool g_mdns_announce_needed = false;
+std::atomic<bool> g_mdns_announce_needed{false};
 
 struct WtcTouchDiagnostics {
   volatile bool spi_ready = false;
@@ -136,9 +140,9 @@ struct WtcTouchDiagnostics {
 };
 
 WtcTouchDiagnostics g_wtc_diag{};
-TaskHandle_t g_touch_task_handle = nullptr;
-volatile bool g_wtc0_irq_latched = false;
-volatile bool g_wtc1_irq_latched = false;
+[[maybe_unused]] TaskHandle_t g_touch_task_handle = nullptr;
+[[maybe_unused]] volatile bool g_wtc0_irq_latched = false;
+[[maybe_unused]] volatile bool g_wtc1_irq_latched = false;
 
 class EspMegawinUartSink final : public rpc::MegawinTxSink {
  public:
@@ -166,9 +170,28 @@ class EspMegawinUartSink final : public rpc::MegawinTxSink {
 
 class EspIdfBootPartitionControl final : public rpc::BootPartitionControl {
  public:
-  bool RollbackToPreviousSlotAndReboot() noexcept override {
+  bool CanRollbackToPreviousSlot() const noexcept {
     const esp_partition_t* prev = esp_ota_get_next_update_partition(nullptr);
-    if (prev != nullptr && esp_ota_set_boot_partition(prev) == ESP_OK) {
+    if (prev == nullptr) {
+      return false;
+    }
+    esp_app_desc_t desc{};
+    return esp_ota_get_partition_description(prev, &desc) == ESP_OK;
+  }
+
+  bool RollbackToPreviousSlotAndReboot() noexcept override {
+    const esp_partition_t* running = esp_ota_get_running_partition();
+    esp_ota_img_states_t st = ESP_OTA_IMG_UNDEFINED;
+    if (running != nullptr &&
+        esp_ota_get_state_partition(running, &st) == ESP_OK &&
+        st == ESP_OTA_IMG_PENDING_VERIFY) {
+      (void)esp_ota_mark_app_invalid_rollback_and_reboot();
+    }
+    const esp_partition_t* prev = esp_ota_get_next_update_partition(nullptr);
+    esp_app_desc_t desc{};
+    if (prev != nullptr &&
+        esp_ota_get_partition_description(prev, &desc) == ESP_OK &&
+        esp_ota_set_boot_partition(prev) == ESP_OK) {
       esp_restart();
       return true;
     }
@@ -180,11 +203,18 @@ class EspIdfBootPartitionControl final : public rpc::BootPartitionControl {
   }
 };
 
+void DeferredRebootTask(void* /*arg*/) {
+  vTaskDelay(pdMS_TO_TICKS(50));
+  esp_restart();
+}
+
 class EspSystemControl final : public rpc::SystemControl {
  public:
   void RebootDevice() noexcept override {
-    vTaskDelay(pdMS_TO_TICKS(50));
-    esp_restart();
+    if (xTaskCreate(&DeferredRebootTask, "usb_reboot", 2048, nullptr, 10, nullptr) !=
+        pdPASS) {
+      esp_restart();
+    }
   }
 };
 
@@ -195,9 +225,11 @@ EspIdfBootPartitionControl g_boot_ctrl;
 rpc::OtaRollbackGuard g_rollback_guard(&g_boot_ctrl,
                                        /*pending_verify=*/false,
                                        kOtaDeadmanTimeoutMs);
-volatile int64_t g_last_activity_us = 0;
+std::atomic<int64_t> g_last_activity_us{0};
 
-void TouchOtaActivity() { g_last_activity_us = esp_timer_get_time(); }
+void TouchOtaActivity() {
+  g_last_activity_us.store(esp_timer_get_time(), std::memory_order_release);
+}
 
 int HexNibble(char c) noexcept {
   if (c >= '0' && c <= '9') return c - '0';
@@ -246,7 +278,11 @@ void LoadFactoryGoogleIdentityAndApplyMac() {
         uint8_t custom_mac[6]{};
         if (std::strlen(mac_str) >= 12U && ParseHexMac12(mac_str, custom_mac)) {
           (void)esp_base_mac_addr_set(custom_mac);
-          std::memcpy(g_gh_identity.mac_hex12, mac_str, 12U);
+          for (size_t i = 0; i < 12U; ++i) {
+            const char c = mac_str[i];
+            g_gh_identity.mac_hex12[i] =
+                (c >= 'a' && c <= 'z') ? static_cast<char>(c - 32) : c;
+          }
           g_gh_identity.mac_hex12[12] = '\0';
         }
       }
@@ -281,23 +317,33 @@ const char* WaveformName(lighting::WaveformKind kind) noexcept {
   }
 }
 
-lighting::WaveformKind ParseWaveformName(const char* s) noexcept {
-  if (std::strstr(s, "\"breathe\"") != nullptr) {
-    return lighting::WaveformKind::kBreathe;
+bool TryParseWaveformExact(const char* name,
+                           lighting::WaveformKind& out) noexcept {
+  if (std::strcmp(name, "none") == 0) {
+    out = lighting::WaveformKind::kNone;
+    return true;
   }
-  if (std::strstr(s, "\"double_pulse\"") != nullptr) {
-    return lighting::WaveformKind::kDoublePulse;
+  if (std::strcmp(name, "breathe") == 0) {
+    out = lighting::WaveformKind::kBreathe;
+    return true;
   }
-  if (std::strstr(s, "\"candle\"") != nullptr) {
-    return lighting::WaveformKind::kCandle;
+  if (std::strcmp(name, "double_pulse") == 0) {
+    out = lighting::WaveformKind::kDoublePulse;
+    return true;
   }
-  if (std::strstr(s, "\"pomodoro_warmdown\"") != nullptr) {
-    return lighting::WaveformKind::kPomodoroWarmdown;
+  if (std::strcmp(name, "candle") == 0) {
+    out = lighting::WaveformKind::kCandle;
+    return true;
   }
-  if (std::strstr(s, "\"sunrise\"") != nullptr) {
-    return lighting::WaveformKind::kSunrise;
+  if (std::strcmp(name, "pomodoro_warmdown") == 0) {
+    out = lighting::WaveformKind::kPomodoroWarmdown;
+    return true;
   }
-  return lighting::WaveformKind::kNone;
+  if (std::strcmp(name, "sunrise") == 0) {
+    out = lighting::WaveformKind::kSunrise;
+    return true;
+  }
+  return false;
 }
 
 bool ParseJsonIntField(const char* body, const char* key, uint32_t& out) noexcept {
@@ -312,7 +358,12 @@ bool ParseJsonIntField(const char* body, const char* key, uint32_t& out) noexcep
   if (*pos < '0' || *pos > '9') {
     return false;
   }
-  out = static_cast<uint32_t>(std::strtoul(pos, nullptr, 10));
+  char* endptr = nullptr;
+  const unsigned long val = std::strtoul(pos, &endptr, 10);
+  if (endptr == nullptr || endptr == pos) {
+    return false;
+  }
+  out = static_cast<uint32_t>(val);
   return true;
 }
 
@@ -442,12 +493,23 @@ void MegawinUartRxTask(void* /*arg*/) {
     if (n > 0) {
       TouchOtaActivity();
       if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
+        const auto prev_st = g_coordinator.state();
         if (g_coordinator.OnMegawinRxBytes(
                 std::span<const uint8_t>(rx_buf, static_cast<size_t>(n)))) {
-          if (!g_coordinator.state().on) {
+          const auto& cur_st = g_coordinator.state();
+          if (cur_st.on != prev_st.on) {
+            g_touch_tracker.RecordPowerTap();
+          } else if (cur_st.brightness_pct != prev_st.brightness_pct) {
+            g_touch_tracker.RecordBrightnessSlide(
+                prev_st.brightness_pct, cur_st.brightness_pct);
+          } else if (cur_st.slider_0_100 != prev_st.slider_0_100) {
+            g_touch_tracker.RecordKelvinSlide(
+                prev_st.slider_0_100, cur_st.slider_0_100);
+          }
+          if (!cur_st.on) {
             g_presence_engine.NotifyManualPowerOff();
           }
-          ApplyHardwareLedc(g_coordinator.state());
+          ApplyHardwareLedc(cur_st);
         }
         (void)xSemaphoreGive(g_coord_mutex);
       }
@@ -628,6 +690,7 @@ void TouchAndPinholeTask(void* /*arg*/) {
   }
 
   uint32_t pinhole_held_ms = 0U;
+  bool pinhole_rollback_attempted = false;
   uint32_t spi_retry_ms = 0U;
   int64_t last_loop_us = esp_timer_get_time();
   rpc::Wtc401TouchDecoder wtc_decoder{};
@@ -640,7 +703,8 @@ void TouchAndPinholeTask(void* /*arg*/) {
 
     if (gpio_get_level(static_cast<gpio_num_t>(kPins.pinhole_reset_btn_gpio)) == 0) {
       pinhole_held_ms += dt_ms;
-      if (pinhole_held_ms >= 3000U) {
+      if (pinhole_held_ms >= 3000U && !pinhole_rollback_attempted) {
+        pinhole_rollback_attempted = true;
         ESP_LOGW(kLogTag, "Pinhole held 3s -> rolling back to stock ota_0!");
         (void)g_boot_ctrl.RollbackToPreviousSlotAndReboot();
       }
@@ -652,6 +716,7 @@ void TouchAndPinholeTask(void* /*arg*/) {
         }
       }
       pinhole_held_ms = 0U;
+      pinhole_rollback_attempted = false;
     }
 
     if (!use_wtc401) {
@@ -723,6 +788,9 @@ void TouchAndPinholeTask(void* /*arg*/) {
         } else if (step.brightness_slid) {
           g_touch_tracker.RecordBrightnessSlide(
               cur.brightness_pct, step.brightness_pct);
+        } else if (step.slider_0_100 != cur.slider_0_100) {
+          g_touch_tracker.RecordKelvinSlide(
+              cur.slider_0_100, step.slider_0_100);
         }
         const auto& st = g_coordinator.NotifyLocalTouchState(
             step.on, step.slider_0_100, step.brightness_pct);
@@ -901,6 +969,9 @@ void StartBlePassiveDiscovery();
 int BleGapDiscCallback(struct ble_gap_event* event, void* /*arg*/) {
   if (event->type == BLE_GAP_EVENT_DISC) {
     g_ble_adv_seen_count = g_ble_adv_seen_count + 1U;
+    if (!g_presence_enabled.load(std::memory_order_relaxed)) {
+      return 0;
+    }
     if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(10)) == pdTRUE) {
       const auto& cfg = g_presence_engine.config();
       if (cfg.enabled && event->disc.rssi >= cfg.rssi_threshold_dbm &&
@@ -921,13 +992,15 @@ int BleGapDiscCallback(struct ble_gap_event* event, void* /*arg*/) {
 }
 
 void StartBlePassiveDiscovery() {
+  uint8_t own_addr_type = BLE_OWN_ADDR_PUBLIC;
+  (void)ble_hs_id_infer_auto(0, &own_addr_type);
   ble_gap_disc_params dparams{};
   dparams.passive = 1;
   dparams.itvl = 160;   // 100 ms interval
   dparams.window = 40;  // 25 ms window (gentle 25% duty cycle for Wi-Fi coexist)
   dparams.filter_duplicates = 0;
   (void)ble_gap_disc(
-      BLE_OWN_ADDR_PUBLIC, BLE_HS_FOREVER, &dparams, &BleGapDiscCallback, nullptr);
+      own_addr_type, BLE_HS_FOREVER, &dparams, &BleGapDiscCallback, nullptr);
 }
 
 void OnBleSync() { StartBlePassiveDiscovery(); }
@@ -949,7 +1022,8 @@ void DeadmanRollbackTask(void* /*arg*/) {
   TouchOtaActivity();
   while (true) {
     vTaskDelay(pdMS_TO_TICKS(1000));
-    const int64_t idle_us = esp_timer_get_time() - g_last_activity_us;
+    const int64_t last_us = g_last_activity_us.load(std::memory_order_acquire);
+    const int64_t idle_us = esp_timer_get_time() - last_us;
     const uint32_t idle_ms =
         idle_us > 0 ? static_cast<uint32_t>(idle_us / 1000LL) : 0U;
     (void)g_rollback_guard.PollElapsed(idle_ms);
@@ -962,12 +1036,8 @@ void IpGotEventHandler(void* /*arg*/,
                        void* event_data) {
   const auto* ev = static_cast<const ip_event_got_ip_t*>(event_data);
   if (ev != nullptr) {
-    const uint32_t addr = ev->ip_info.ip.addr;
-    g_gh_identity.ipv4[0] = static_cast<uint8_t>(addr & 0xFFU);
-    g_gh_identity.ipv4[1] = static_cast<uint8_t>((addr >> 8U) & 0xFFU);
-    g_gh_identity.ipv4[2] = static_cast<uint8_t>((addr >> 16U) & 0xFFU);
-    g_gh_identity.ipv4[3] = static_cast<uint8_t>((addr >> 24U) & 0xFFU);
-    g_mdns_announce_needed = true;
+    g_ipv4_raw.store(ev->ip_info.ip.addr, std::memory_order_release);
+    g_mdns_announce_needed.store(true, std::memory_order_release);
   }
 }
 
@@ -996,7 +1066,13 @@ void PullHttpOtaTask(void* arg) {
   }
 
   const esp_partition_t* next = esp_ota_get_next_update_partition(nullptr);
-  if (next == nullptr) {
+  // Protect factory stock Google_Lamp in `ota_0` on TCP :3333 UPDATE!
+  if (next == nullptr || std::strcmp(next->label, "ota_0") == 0) {
+    ESP_LOGW(kLogTag, "Refusing TCP :3333 UPDATE into factory partition ota_0");
+    vTaskDelete(nullptr);
+    return;
+  }
+  if (g_ota_in_progress.exchange(true, std::memory_order_acq_rel)) {
     vTaskDelete(nullptr);
     return;
   }
@@ -1049,6 +1125,7 @@ void PullHttpOtaTask(void* arg) {
   if (client != nullptr) {
     esp_http_client_cleanup(client);
   }
+  g_ota_in_progress.store(false, std::memory_order_release);
   vTaskDelete(nullptr);
 }
 
@@ -1092,6 +1169,7 @@ void GoogleHomeTcpServerTask(void* /*arg*/) {
       s_rx[n] = '\0';
       TouchOtaActivity();
       size_t resp_n = 0U;
+      bool is_update = false;
       if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
         bool changed = false;
         resp_n = rpc::HandleGoogleHomeTcpRequest(
@@ -1099,7 +1177,8 @@ void GoogleHomeTcpServerTask(void* /*arg*/) {
             g_gh_identity,
             g_coordinator,
             s_tx,
-            changed);
+            changed,
+            &is_update);
         if (changed) {
           if (!g_coordinator.state().on) {
             g_presence_engine.NotifyManualPowerOff();
@@ -1110,8 +1189,8 @@ void GoogleHomeTcpServerTask(void* /*arg*/) {
       }
       if (resp_n > 0U) {
         (void)send(fd, s_tx, resp_n, 0);
-        const char* req_str = reinterpret_cast<const char*>(s_rx);
-        if (std::strstr(req_str, "\"UPDATE\"") != nullptr) {
+        if (is_update) {
+          const char* req_str = reinterpret_cast<const char*>(s_rx);
           const char* upos = std::strstr(req_str, "\"url\"");
           if (upos != nullptr) {
             const char* q1 = std::strchr(upos + 5, '"');
@@ -1121,8 +1200,11 @@ void GoogleHomeTcpServerTask(void* /*arg*/) {
               auto* heap_url = static_cast<char*>(std::calloc(256, 1));
               if (heap_url != nullptr) {
                 std::memcpy(heap_url, q1 + 1, static_cast<size_t>(q2 - q1 - 1));
-                xTaskCreate(
-                    &PullHttpOtaTask, "gh_pull_ota", 6144, heap_url, 5, nullptr);
+                if (xTaskCreate(
+                        &PullHttpOtaTask, "gh_pull_ota", 6144, heap_url, 5, nullptr) !=
+                    pdPASS) {
+                  std::free(heap_url);
+                }
               }
             }
           }
@@ -1199,6 +1281,8 @@ void GoogleHomeMdnsTask(void* /*arg*/) {
   mreq.imr_multiaddr.s_addr = inet_addr("224.0.0.251");
   mreq.imr_interface.s_addr = htonl(INADDR_ANY);
   (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
+  uint8_t loop = 0U;
+  (void)setsockopt(sock, IPPROTO_IP, IP_MULTICAST_LOOP, &loop, sizeof(loop));
 
   timeval tv{};
   tv.tv_sec = 1;
@@ -1213,13 +1297,20 @@ void GoogleHomeMdnsTask(void* /*arg*/) {
   static uint8_t s_tx[512]{};
   uint32_t secs_since_announce = 0U;
   while (true) {
-    if (g_gh_identity.ipv4[0] != 0U &&
-        (g_mdns_announce_needed || secs_since_announce >= 30U)) {
-      g_mdns_announce_needed = false;
+    const uint32_t raw_ip = g_ipv4_raw.load(std::memory_order_acquire);
+    rpc::GoogleHomeIdentity snap_id = g_gh_identity;
+    snap_id.ipv4[0] = static_cast<uint8_t>(raw_ip & 0xFFU);
+    snap_id.ipv4[1] = static_cast<uint8_t>((raw_ip >> 8U) & 0xFFU);
+    snap_id.ipv4[2] = static_cast<uint8_t>((raw_ip >> 16U) & 0xFFU);
+    snap_id.ipv4[3] = static_cast<uint8_t>((raw_ip >> 24U) & 0xFFU);
+
+    if (snap_id.ipv4[0] != 0U &&
+        (g_mdns_announce_needed.exchange(false, std::memory_order_acq_rel) ||
+         secs_since_announce >= 30U)) {
       secs_since_announce = 0U;
       // Re-join multicast after Wi-Fi STA IP is assigned
       (void)setsockopt(sock, IPPROTO_IP, IP_ADD_MEMBERSHIP, &mreq, sizeof(mreq));
-      const size_t pkt_len = rpc::BuildGed7MdnsResponse(g_gh_identity, s_tx);
+      const size_t pkt_len = rpc::BuildGed7MdnsResponse(snap_id, s_tx);
       if (pkt_len > 0U) {
         (void)sendto(sock,
                      s_tx,
@@ -1238,11 +1329,11 @@ void GoogleHomeMdnsTask(void* /*arg*/) {
                            0,
                            reinterpret_cast<sockaddr*>(&peer),
                            &peer_len);
-    if (n > 0 && g_gh_identity.ipv4[0] != 0U &&
+    if (n > 0 && snap_id.ipv4[0] != 0U &&
         rpc::IsGed7MdnsQuery(
             std::span<const uint8_t>(s_rx, static_cast<size_t>(n)),
-            g_gh_identity)) {
-      const size_t pkt_len = rpc::BuildGed7MdnsResponse(g_gh_identity, s_tx);
+            snap_id)) {
+      const size_t pkt_len = rpc::BuildGed7MdnsResponse(snap_id, s_tx);
       if (pkt_len > 0U) {
         (void)sendto(sock,
                      s_tx,
@@ -1283,6 +1374,14 @@ int FormatStateJson(char* buf,
       WaveformName(st.active_waveform));
 }
 
+ssize_t SafeJsonLen(int raw_len, size_t cap) noexcept {
+  if (raw_len <= 0 || cap == 0U) {
+    return 0;
+  }
+  return static_cast<ssize_t>(
+      std::min<size_t>(static_cast<size_t>(raw_len), cap - 1U));
+}
+
 esp_err_t HandleGetInfo(httpd_req_t* req) {
   TouchOtaActivity();
   uint8_t mac[6]{};
@@ -1293,22 +1392,25 @@ esp_err_t HandleGetInfo(httpd_req_t* req) {
   (void)esp_flash_get_size(nullptr, &flash_size);
 
   lighting::ComputedState st{};
-  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    st = g_coordinator.state();
-    (void)xSemaphoreGive(g_coord_mutex);
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "Coordinator busy");
   }
+  st = g_coordinator.state();
+  (void)xSemaphoreGive(g_coord_mutex);
 
   char json[704]{};
   const int len = std::snprintf(
       json,
       sizeof(json),
-      "{\"project\":\"open_dlight\",\"version\":\"0.5.2\",\"hw_rev\":\"%s\","
+      "{\"project\":\"open_dlight\",\"version\":\"%s\",\"hw_rev\":\"%s\","
       "\"mac_address\":\"%02X:%02X:%02X:%02X:%02X:%02X\","
       "\"google_home_bridge\":%s,"
       "\"running_partition\":\"%s\",\"next_partition\":\"%s\","
       "\"flash_size_bytes\":%lu,\"pending_verify\":%s,\"on\":%s,"
       "\"brightness_pct\":%u,\"color_temp_kelvin\":%u,"
       "\"warm_pwm_permille\":%u,\"cool_pwm_permille\":%u,\"waveform\":\"%s\"}",
+      rpc::kOpenDLightVersion,
       g_hw_rev_str,
       mac[0],
       mac[1],
@@ -1329,20 +1431,22 @@ esp_err_t HandleGetInfo(httpd_req_t* req) {
       WaveformName(st.active_waveform));
 
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json, len);
+  return httpd_resp_send(req, json, SafeJsonLen(len, sizeof(json)));
 }
 
 esp_err_t HandleGetState(httpd_req_t* req) {
   TouchOtaActivity();
   lighting::ComputedState st{};
-  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    st = g_coordinator.state();
-    (void)xSemaphoreGive(g_coord_mutex);
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "Coordinator busy");
   }
+  st = g_coordinator.state();
+  (void)xSemaphoreGive(g_coord_mutex);
   char json[320]{};
   const int len = FormatStateJson(json, sizeof(json), st);
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json, len);
+  return httpd_resp_send(req, json, SafeJsonLen(len, sizeof(json)));
 }
 
 esp_err_t HandleGetTouch(httpd_req_t* req) {
@@ -1356,19 +1460,21 @@ esp_err_t HandleGetTouch(httpd_req_t* req) {
   uint32_t seq = 0U;
   rpc::TouchGesture gest = rpc::TouchGesture::kNone;
   lighting::ComputedState st{};
-  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    if (std::strcmp(sim, "power_tap") == 0) {
-      g_touch_tracker.RecordSimulated(rpc::TouchGesture::kPowerTap);
-    } else if (std::strcmp(sim, "slider_down") == 0) {
-      g_touch_tracker.RecordSimulated(rpc::TouchGesture::kSliderDown);
-    } else if (std::strcmp(sim, "slider_up") == 0) {
-      g_touch_tracker.RecordSimulated(rpc::TouchGesture::kSliderUp);
-    }
-    seq = g_touch_tracker.touch_seq();
-    gest = g_touch_tracker.last_gesture();
-    st = g_coordinator.state();
-    (void)xSemaphoreGive(g_coord_mutex);
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "Coordinator busy");
   }
+  if (std::strcmp(sim, "power_tap") == 0) {
+    g_touch_tracker.RecordSimulated(rpc::TouchGesture::kPowerTap);
+  } else if (std::strcmp(sim, "slider_down") == 0) {
+    g_touch_tracker.RecordSimulated(rpc::TouchGesture::kSliderDown);
+  } else if (std::strcmp(sim, "slider_up") == 0) {
+    g_touch_tracker.RecordSimulated(rpc::TouchGesture::kSliderUp);
+  }
+  seq = g_touch_tracker.touch_seq();
+  gest = g_touch_tracker.last_gesture();
+  st = g_coordinator.state();
+  (void)xSemaphoreGive(g_coord_mutex);
 
 #ifndef CONFIG_ETH_USE_OPENETH
   const bool cur_int0_low =
@@ -1419,7 +1525,7 @@ esp_err_t HandleGetTouch(httpd_req_t* req) {
       uptime_s,
       reset_reason);
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json, len);
+  return httpd_resp_send(req, json, SafeJsonLen(len, sizeof(json)));
 }
 
 int FormatPresenceJson(char* buf, size_t cap) noexcept {
@@ -1446,13 +1552,14 @@ int FormatPresenceJson(char* buf, size_t cap) noexcept {
 esp_err_t HandleGetPresence(httpd_req_t* req) {
   TouchOtaActivity();
   char json[384]{};
-  int len = 0;
-  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(50)) == pdTRUE) {
-    len = FormatPresenceJson(json, sizeof(json));
-    (void)xSemaphoreGive(g_coord_mutex);
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "Coordinator busy");
   }
+  const int len = FormatPresenceJson(json, sizeof(json));
+  (void)xSemaphoreGive(g_coord_mutex);
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json, len);
+  return httpd_resp_send(req, json, SafeJsonLen(len, sizeof(json)));
 }
 
 bool ParseJsonSignedInt(const char* body, const char* key, int& out) noexcept {
@@ -1461,7 +1568,12 @@ bool ParseJsonSignedInt(const char* body, const char* key, int& out) noexcept {
   pos += std::strlen(key);
   while (*pos == ' ' || *pos == ':' || *pos == '\t') ++pos;
   if ((*pos < '0' || *pos > '9') && *pos != '-') return false;
-  out = static_cast<int>(std::strtol(pos, nullptr, 10));
+  char* endptr = nullptr;
+  const long val = std::strtol(pos, &endptr, 10);
+  if (endptr == nullptr || endptr == pos || (endptr == pos + 1 && *pos == '-')) {
+    return false;
+  }
+  out = static_cast<int>(val);
   return true;
 }
 
@@ -1477,7 +1589,12 @@ bool ParseJsonStrField(const char* body,
   ++pos;
   size_t w = 0U;
   while (*pos != '\0' && *pos != '"' && w + 1U < cap) {
-    out[w++] = *pos++;
+    const auto uch = static_cast<unsigned char>(*pos++);
+    if (uch < 0x20U || uch == '\\') {
+      out[0] = '\0';
+      return false;
+    }
+    out[w++] = static_cast<char>(uch);
   }
   out[w] = '\0';
   return *pos == '"';
@@ -1501,54 +1618,77 @@ esp_err_t HandlePostPresence(httpd_req_t* req) {
   }
   body[received] = '\0';
 
-  char json[384]{};
-  int len = 0;
-  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-    rpc::PresenceConfig cfg = g_presence_engine.config();
-    bool en = cfg.enabled;
-    if (ParseJsonBoolField(body, "\"enabled\"", en)) {
-      cfg.enabled = en;
+  char new_phone_ip[20]{};
+  bool has_phone_ip = false;
+  if (std::strstr(body, "\"phone_ip\"") != nullptr) {
+    if (!ParseJsonStrField(
+            body, "\"phone_ip\"", new_phone_ip, sizeof(new_phone_ip))) {
+      return httpd_resp_send_err(
+          req, HTTPD_400_BAD_REQUEST, "Invalid phone_ip string");
     }
-    int rssi_val = 0;
-    if (ParseJsonSignedInt(body, "\"rssi_threshold_dbm\"", rssi_val)) {
-      cfg.rssi_threshold_dbm =
-          static_cast<int8_t>(std::clamp(rssi_val, -100, -25));
+    if (new_phone_ip[0] != '\0') {
+      in_addr dummy{};
+      if (inet_aton(new_phone_ip, &dummy) == 0) {
+        return httpd_resp_send_err(
+            req, HTTPD_400_BAD_REQUEST, "phone_ip must be a valid IPv4 address");
+      }
     }
-    uint32_t timeout_s = 0U;
-    if (ParseJsonIntField(body, "\"auto_off_timeout_s\"", timeout_s)) {
-      cfg.auto_off_timeout_ms = std::max<uint32_t>(timeout_s, 5U) * 1000U;
-    }
-    uint32_t wk_k = 0U;
-    if (ParseJsonIntField(body, "\"wake_kelvin\"", wk_k)) {
-      cfg.wake_kelvin = static_cast<uint16_t>(wk_k);
-    }
-    uint32_t wk_b = 0U;
-    if (ParseJsonIntField(body, "\"wake_brightness_pct\"", wk_b)) {
-      cfg.wake_brightness_pct =
-          static_cast<uint8_t>(std::clamp<uint32_t>(wk_b, 1U, 100U));
-    }
-    (void)ParseJsonStrField(
-        body, "\"ble_filter\"", cfg.ble_filter, sizeof(cfg.ble_filter));
-    (void)ParseJsonStrField(
-        body, "\"phone_ip\"", cfg.phone_ip, sizeof(cfg.phone_ip));
-    g_presence_engine.Configure(cfg);
-
-    int sim_rssi = 0;
-    if (ParseJsonSignedInt(body, "\"simulate_rssi\"", sim_rssi)) {
-      const uint64_t now_ms =
-          static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
-      const auto act = g_presence_engine.ObserveSignal(
-          now_ms,
-          static_cast<int8_t>(std::clamp(sim_rssi, -120, 0)),
-          g_coordinator.state().on);
-      ApplyPresenceActionLocked(act);
-    }
-
-    len = FormatPresenceJson(json, sizeof(json));
-    (void)xSemaphoreGive(g_coord_mutex);
+    has_phone_ip = true;
   }
+
+  char json[384]{};
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "Coordinator busy");
+  }
+  rpc::PresenceConfig cfg = g_presence_engine.config();
+  bool en = cfg.enabled;
+  if (ParseJsonBoolField(body, "\"enabled\"", en)) {
+    cfg.enabled = en;
+  }
+  int rssi_val = 0;
+  if (ParseJsonSignedInt(body, "\"rssi_threshold_dbm\"", rssi_val)) {
+    cfg.rssi_threshold_dbm =
+        static_cast<int8_t>(std::clamp(rssi_val, -100, -25));
+  }
+  uint32_t timeout_s = 0U;
+  if (ParseJsonIntField(body, "\"auto_off_timeout_s\"", timeout_s)) {
+    cfg.auto_off_timeout_ms =
+        std::clamp<uint32_t>(timeout_s, 5U, 86400U) * 1000U;
+  }
+  uint32_t wk_k = 0U;
+  if (ParseJsonIntField(body, "\"wake_kelvin\"", wk_k)) {
+    cfg.wake_kelvin = static_cast<uint16_t>(
+        std::clamp<uint32_t>(wk_k, lighting::kMinKelvin, lighting::kMaxKelvin));
+  }
+  uint32_t wk_b = 0U;
+  if (ParseJsonIntField(body, "\"wake_brightness_pct\"", wk_b)) {
+    cfg.wake_brightness_pct =
+        static_cast<uint8_t>(std::clamp<uint32_t>(wk_b, 1U, 100U));
+  }
+  (void)ParseJsonStrField(
+      body, "\"ble_filter\"", cfg.ble_filter, sizeof(cfg.ble_filter));
+  if (has_phone_ip) {
+    std::memcpy(cfg.phone_ip, new_phone_ip, sizeof(cfg.phone_ip));
+  }
+  g_presence_engine.Configure(cfg);
+  g_presence_enabled.store(cfg.enabled, std::memory_order_release);
+
+  int sim_rssi = 0;
+  if (ParseJsonSignedInt(body, "\"simulate_rssi\"", sim_rssi)) {
+    const uint64_t now_ms =
+        static_cast<uint64_t>(esp_timer_get_time() / 1000LL);
+    const auto act = g_presence_engine.ObserveSignal(
+        now_ms,
+        static_cast<int8_t>(std::clamp(sim_rssi, -120, 0)),
+        g_coordinator.state().on);
+    ApplyPresenceActionLocked(act);
+  }
+
+  const int len = FormatPresenceJson(json, sizeof(json));
+  (void)xSemaphoreGive(g_coord_mutex);
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json, len);
+  return httpd_resp_send(req, json, SafeJsonLen(len, sizeof(json)));
 }
 
 esp_err_t HandlePostState(httpd_req_t* req) {
@@ -1569,56 +1709,70 @@ esp_err_t HandlePostState(httpd_req_t* req) {
   }
   body[received] = '\0';
 
-  lighting::ComputedState updated{};
-  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) == pdTRUE) {
-    if (std::strstr(body, "\"waveform\"") != nullptr &&
-        std::strstr(body, "\"none\"") == nullptr) {
-      const auto wf_kind = ParseWaveformName(body);
-      uint32_t k = g_coordinator.state().color_temp_kelvin;
-      uint32_t bri = 85U;
-      uint32_t period_ms = 1200U;
-      uint32_t cycles = 0U;
-      (void)ParseJsonIntField(body, "\"color_temp_kelvin\"", k);
-      (void)ParseJsonIntField(body, "\"brightness_pct\"", bri);
-      (void)ParseJsonIntField(body, "\"period_ms\"", period_ms);
-      (void)ParseJsonIntField(body, "\"cycles\"", cycles);
-      updated = g_coordinator.StartWaveformFromHost(
-          wf_kind,
-          static_cast<uint16_t>(k),
-          static_cast<uint8_t>(std::min<uint32_t>(bri, 100U)),
-          period_ms,
-          static_cast<uint16_t>(std::min<uint32_t>(cycles, 1000U)));
-    } else {
-      lighting::StatePatch patch{};
-      bool on_val = false;
-      uint32_t bri_val = 0U;
-      uint32_t k_val = 0U;
-      if (ParseJsonBoolField(body, "\"on\"", on_val)) {
-        patch.has_on = true;
-        patch.on = on_val;
-      }
-      if (ParseJsonIntField(body, "\"brightness_pct\"", bri_val)) {
-        patch.has_brightness = true;
-        patch.brightness_pct =
-            static_cast<uint8_t>(std::min<uint32_t>(bri_val, 100U));
-      }
-      if (ParseJsonIntField(body, "\"color_temp_kelvin\"", k_val)) {
-        patch.has_kelvin = true;
-        patch.color_temp_kelvin = static_cast<uint16_t>(k_val);
-      }
-      updated = g_coordinator.SetStateFromHost(patch);
-      if (patch.has_on && !patch.on) {
-        g_presence_engine.NotifyManualPowerOff();
-      }
+  char wf_name[32]{};
+  bool has_wf_field = false;
+  lighting::WaveformKind wf_kind = lighting::WaveformKind::kNone;
+  if (std::strstr(body, "\"waveform\"") != nullptr) {
+    if (!ParseJsonStrField(body, "\"waveform\"", wf_name, sizeof(wf_name)) ||
+        !TryParseWaveformExact(wf_name, wf_kind)) {
+      return httpd_resp_send_err(
+          req, HTTPD_400_BAD_REQUEST, "Unknown waveform name");
     }
-    ApplyHardwareLedc(updated);
-    (void)xSemaphoreGive(g_coord_mutex);
+    has_wf_field = true;
   }
+
+  if (xSemaphoreTake(g_coord_mutex, pdMS_TO_TICKS(100)) != pdTRUE) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "Coordinator busy");
+  }
+  lighting::ComputedState updated{};
+  if (has_wf_field && wf_kind != lighting::WaveformKind::kNone) {
+    uint32_t k = g_coordinator.state().color_temp_kelvin;
+    uint32_t bri = 85U;
+    uint32_t period_ms = 1200U;
+    uint32_t cycles = 0U;
+    (void)ParseJsonIntField(body, "\"color_temp_kelvin\"", k);
+    (void)ParseJsonIntField(body, "\"brightness_pct\"", bri);
+    (void)ParseJsonIntField(body, "\"period_ms\"", period_ms);
+    (void)ParseJsonIntField(body, "\"cycles\"", cycles);
+    updated = g_coordinator.StartWaveformFromHost(
+        wf_kind,
+        static_cast<uint16_t>(
+            std::clamp<uint32_t>(k, lighting::kMinKelvin, lighting::kMaxKelvin)),
+        static_cast<uint8_t>(std::min<uint32_t>(bri, 100U)),
+        period_ms,
+        static_cast<uint16_t>(std::min<uint32_t>(cycles, 1000U)));
+  } else {
+    lighting::StatePatch patch{};
+    bool on_val = false;
+    uint32_t bri_val = 0U;
+    uint32_t k_val = 0U;
+    if (ParseJsonBoolField(body, "\"on\"", on_val)) {
+      patch.has_on = true;
+      patch.on = on_val;
+    }
+    if (ParseJsonIntField(body, "\"brightness_pct\"", bri_val)) {
+      patch.has_brightness = true;
+      patch.brightness_pct =
+          static_cast<uint8_t>(std::min<uint32_t>(bri_val, 100U));
+    }
+    if (ParseJsonIntField(body, "\"color_temp_kelvin\"", k_val)) {
+      patch.has_kelvin = true;
+      patch.color_temp_kelvin = static_cast<uint16_t>(
+          std::clamp<uint32_t>(k_val, lighting::kMinKelvin, lighting::kMaxKelvin));
+    }
+    updated = g_coordinator.SetStateFromHost(patch);
+    if (patch.has_on && !patch.on) {
+      g_presence_engine.NotifyManualPowerOff();
+    }
+  }
+  ApplyHardwareLedc(updated);
+  (void)xSemaphoreGive(g_coord_mutex);
 
   char json[320]{};
   const int len = FormatStateJson(json, sizeof(json), updated);
   httpd_resp_set_type(req, "application/json");
-  return httpd_resp_send(req, json, len);
+  return httpd_resp_send(req, json, SafeJsonLen(len, sizeof(json)));
 }
 
 esp_err_t HandlePostOta(httpd_req_t* req) {
@@ -1644,14 +1798,18 @@ esp_err_t HandlePostOta(httpd_req_t* req) {
     return httpd_resp_sendstr(
         req,
         "{\"error\":\"Refusing to overwrite factory ota_0 without "
-        "?allow_overwrite_ota0=1; use wifi-ota --preserve-ota0 or pass "
-        "--allow-overwrite-ota0\"}");
+        "?allow_overwrite_ota0=1; roll back to ota_0 first (POST /api/rollback "
+        "+ wifi-ota --via-tcp-3333) or pass --allow-overwrite-ota0\"}");
   }
 
   const size_t total = req->content_len;
   if (total < 65536U || total > next->size) {
     return httpd_resp_send_err(
         req, HTTPD_400_BAD_REQUEST, "Invalid firmware image size");
+  }
+  if (g_ota_in_progress.exchange(true, std::memory_order_acq_rel)) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "OTA already in progress");
   }
 
   static uint8_t s_ota_buf[4096]{};
@@ -1667,16 +1825,19 @@ esp_err_t HandlePostOta(httpd_req_t* req) {
         httpd_req_recv(req, reinterpret_cast<char*>(s_ota_buf), want);
     if (r <= 0) {
       if (begun) (void)esp_ota_abort(ota_handle);
+      g_ota_in_progress.store(false, std::memory_order_release);
       return httpd_resp_send_err(
           req, HTTPD_400_BAD_REQUEST, "Truncated OTA upload");
     }
     if (!begun) {
       if (s_ota_buf[0] != ESP_IMAGE_HEADER_MAGIC) {
+        g_ota_in_progress.store(false, std::memory_order_release);
         return httpd_resp_send_err(
             req, HTTPD_400_BAD_REQUEST, "Missing 0xE9 ESP-IDF image magic");
       }
       if (esp_ota_begin(next, OTA_WITH_SEQUENTIAL_WRITES, &ota_handle) !=
           ESP_OK) {
+        g_ota_in_progress.store(false, std::memory_order_release);
         return httpd_resp_send_err(
             req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_begin failed");
       }
@@ -1684,6 +1845,7 @@ esp_err_t HandlePostOta(httpd_req_t* req) {
     }
     if (esp_ota_write(ota_handle, s_ota_buf, static_cast<size_t>(r)) != ESP_OK) {
       (void)esp_ota_abort(ota_handle);
+      g_ota_in_progress.store(false, std::memory_order_release);
       return httpd_resp_send_err(
           req, HTTPD_500_INTERNAL_SERVER_ERROR, "esp_ota_write failed");
     }
@@ -1692,6 +1854,7 @@ esp_err_t HandlePostOta(httpd_req_t* req) {
 
   if (esp_ota_end(ota_handle) != ESP_OK ||
       esp_ota_set_boot_partition(next) != ESP_OK) {
+    g_ota_in_progress.store(false, std::memory_order_release);
     return httpd_resp_send_err(
         req, HTTPD_400_BAD_REQUEST, "OTA image digest/set_boot failed");
   }
@@ -1705,7 +1868,7 @@ esp_err_t HandlePostOta(httpd_req_t* req) {
       next->label,
       static_cast<unsigned long>(total));
   httpd_resp_set_type(req, "application/json");
-  (void)httpd_resp_send(req, resp, rlen);
+  (void)httpd_resp_send(req, resp, SafeJsonLen(rlen, sizeof(resp)));
   vTaskDelay(pdMS_TO_TICKS(200));
   esp_restart();
   return ESP_OK;
@@ -1760,6 +1923,10 @@ esp_err_t HandlePostConfirm(httpd_req_t* req) {
 }
 
 esp_err_t HandlePostRollback(httpd_req_t* req) {
+  if (!g_boot_ctrl.CanRollbackToPreviousSlot()) {
+    return httpd_resp_send_err(
+        req, HTTPD_500_INTERNAL_SERVER_ERROR, "No valid previous OTA image");
+  }
   httpd_resp_set_type(req, "application/json");
   (void)httpd_resp_sendstr(req, "{\"rolling_back\":true}");
   vTaskDelay(pdMS_TO_TICKS(150));
@@ -1826,6 +1993,7 @@ void TryLoadCustomNvsWifiCredentials(wifi_config_t* sta_cfg) {
   if (nvs_entry_find("nvs", nullptr, NVS_TYPE_STR, &it) != ESP_OK) {
     return;
   }
+  char ssid_ns[16]{};
   char found_ssid[33]{};
   char found_pass[65]{};
   while (it != nullptr) {
@@ -1836,8 +2004,13 @@ void TryLoadCustomNvsWifiCredentials(wifi_config_t* sta_cfg) {
         if (found_ssid[0] == '\0' &&
             ContainsAsciiCaseInsensitive(info.key, "ssid")) {
           size_t len = sizeof(found_ssid);
-          (void)nvs_get_str(h, info.key, found_ssid, &len);
+          if (nvs_get_str(h, info.key, found_ssid, &len) == ESP_OK &&
+              found_ssid[0] != '\0') {
+            std::snprintf(ssid_ns, sizeof(ssid_ns), "%s", info.namespace_name);
+          }
         } else if (found_pass[0] == '\0' &&
+                   (ssid_ns[0] == '\0' ||
+                    std::strcmp(ssid_ns, info.namespace_name) == 0) &&
                    (ContainsAsciiCaseInsensitive(info.key, "pass") ||
                     ContainsAsciiCaseInsensitive(info.key, "pwd") ||
                     ContainsAsciiCaseInsensitive(info.key, "psk"))) {
@@ -1855,12 +2028,13 @@ void TryLoadCustomNvsWifiCredentials(wifi_config_t* sta_cfg) {
     nvs_release_iterator(it);
   }
   if (found_ssid[0] != '\0') {
-    std::strncpy(reinterpret_cast<char*>(sta_cfg->sta.ssid),
-                 found_ssid,
-                 sizeof(sta_cfg->sta.ssid) - 1);
-    std::strncpy(reinterpret_cast<char*>(sta_cfg->sta.password),
-                 found_pass,
-                 sizeof(sta_cfg->sta.password) - 1);
+    const size_t slen = std::min<size_t>(std::strlen(found_ssid), sizeof(sta_cfg->sta.ssid));
+    std::memset(sta_cfg->sta.ssid, 0, sizeof(sta_cfg->sta.ssid));
+    std::memcpy(sta_cfg->sta.ssid, found_ssid, slen);
+    const size_t plen =
+        std::min<size_t>(std::strlen(found_pass), sizeof(sta_cfg->sta.password) - 1U);
+    std::memset(sta_cfg->sta.password, 0, sizeof(sta_cfg->sta.password));
+    std::memcpy(sta_cfg->sta.password, found_pass, plen);
   }
 }
 
@@ -1881,16 +2055,18 @@ void InitReuseNvsWifiStation() {
       WIFI_EVENT, ESP_EVENT_ANY_ID, &WifiEventHandler, nullptr, nullptr);
   (void)esp_event_handler_instance_register(
       IP_EVENT, IP_EVENT_STA_GOT_IP, &IpGotEventHandler, nullptr, nullptr);
-  (void)esp_wifi_set_mode(WIFI_MODE_STA);
 
+  // Snapshot stored STA credentials from NVS before switching storage to RAM so
+  // `esp_wifi_set_mode` never mutates flash `nvs.net80211`!
   wifi_config_t sta_cfg{};
   (void)esp_wifi_get_config(WIFI_IF_STA, &sta_cfg);
   (void)esp_wifi_set_storage(WIFI_STORAGE_RAM);
+  (void)esp_wifi_set_mode(WIFI_MODE_STA);
   if (sta_cfg.sta.ssid[0] == '\0') {
     TryLoadCustomNvsWifiCredentials(&sta_cfg);
-    if (sta_cfg.sta.ssid[0] != '\0') {
-      (void)esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
-    }
+  }
+  if (sta_cfg.sta.ssid[0] != '\0') {
+    (void)esp_wifi_set_config(WIFI_IF_STA, &sta_cfg);
   }
   (void)esp_wifi_start();
 }
@@ -1944,7 +2120,7 @@ extern "C" void app_main(void) {
                       mac[4],
                       mac[5]);
   g_coordinator.SetMacHex12(mac_hex12);
-  if (g_gh_identity.mac_hex12[0] == '0' && g_gh_identity.mac_hex12[1] == '0') {
+  if (std::strcmp(g_gh_identity.mac_hex12, "000000000000") == 0) {
     std::memcpy(g_gh_identity.mac_hex12, mac_hex12, 13U);
   }
 
@@ -1960,8 +2136,7 @@ extern "C" void app_main(void) {
 #ifdef CONFIG_ETH_USE_OPENETH
   arm_deadman = true;
 #endif
-  g_rollback_guard =
-      open_dlight::rpc::OtaRollbackGuard(&g_boot_ctrl, arm_deadman, kOtaDeadmanTimeoutMs);
+  g_rollback_guard.Arm(arm_deadman, kOtaDeadmanTimeoutMs);
 
   xTaskCreate(&DeadmanRollbackTask,
               "ota_deadman",
@@ -1970,9 +2145,11 @@ extern "C" void app_main(void) {
               configMAX_PRIORITIES - 1,
               nullptr);
 #ifdef CONFIG_ETH_USE_OPENETH
+  g_coordinator.SetDeviceIdentity(g_gh_identity.device_id, g_hw_rev_str);
   InitQemuOpenEthNetwork();
 #else
   InitGed7LedcAndGpios();
+  g_coordinator.SetDeviceIdentity(g_gh_identity.device_id, g_hw_rev_str);
   InitMegawinUartBridge();
   xTaskCreate(&MegawinUartRxTask, "megawin_uart", 4096, nullptr, 10, nullptr);
   xTaskCreate(&TouchAndPinholeTask, "ged7_touch", 4096, nullptr, 8, nullptr);

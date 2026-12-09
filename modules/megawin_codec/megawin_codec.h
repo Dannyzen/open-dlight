@@ -36,7 +36,7 @@ inline constexpr uint16_t kOpcodeAck = 0x07AC;
 inline constexpr uint8_t kHidFeatureReportDfuId = 0x40;
 
 inline constexpr size_t kMinTailLen = 5;
-inline constexpr size_t kMaxTailLen = 512;
+inline constexpr size_t kMaxTailLen = 1024;
 inline constexpr size_t kMaxFrameSize = 4 + kMaxTailLen;
 
 [[nodiscard]] constexpr uint16_t Crc16Xmodem(

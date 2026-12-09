@@ -262,6 +262,20 @@ def test_probe_tcp3333_ota_reachability_detects_vlan_isolation() -> None:
             timeout_s=0.3,
         )
         assert reachable is False
+
+        t2 = threading.Thread(target=isolated_lamp, daemon=True)
+        t2.start()
+        with pytest.raises(RuntimeError, match="never connected back"):
+            push_wifi_ota_tcp3333(
+                "127.0.0.1",
+                _make_valid_esp32_app(),
+                advertise_host="127.0.0.1",
+                device_id="FAKEDID9",
+                port=tcp_port,
+                wait_s=0.2,
+                consent_acknowledged=True,
+            )
+        t2.join(timeout=2.0)
     finally:
         srv_sock.close()
         t.join(timeout=2.0)

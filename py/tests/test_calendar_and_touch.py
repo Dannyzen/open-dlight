@@ -115,7 +115,7 @@ def test_ics_and_json_calendar_5min_alert_deduplication(tmp_path: Path) -> None:
     assert triggered2 == []
     assert signaled == ["meeting_warning_5m"]
 
-    # Verify Outlook / Google Calendar JSON event parsing too
+    # Verify Outlook / Google Calendar JSON event parsing too (including Graph start.timeZone!)
     j_events = parse_json_events(
         [
             {
@@ -123,11 +123,45 @@ def test_ics_and_json_calendar_5min_alert_deduplication(tmp_path: Path) -> None:
                 "subject": "Design Review",
                 "start": {"dateTime": "2026-12-04T14:04:00Z"},
                 "isCancelled": False,
-            }
+            },
+            {
+                "id": "graph-ny",
+                "subject": "Outlook NY Meeting",
+                "start": {
+                    "dateTime": "2026-12-04T09:04:00.0000000",
+                    "timeZone": "America/New_York",
+                },
+                "isCancelled": False,
+            },
         ]
     )
-    assert len(j_events) == 1
+    assert len(j_events) == 2
     assert j_events[0].summary == "Design Review"
+    assert j_events[1].start_utc == datetime(2026, 12, 4, 14, 4, 0, tzinfo=UTC)
+
+    # RFC 5545 VALUE=DATE-TIME + quoted TZID + Windows Exchange TZID must not be dropped or crash!
+    apple_exchange_ics = """BEGIN:VCALENDAR
+BEGIN:VEVENT
+UID:dt-explicit-1
+SUMMARY:Apple CalDAV Timed Event
+DTSTART;TZID="America/New_York";VALUE=DATE-TIME:20261204T090300
+END:VEVENT
+BEGIN:VEVENT
+UID:dt-win-2
+SUMMARY:Exchange Windows TZ Event
+DTSTART;TZID="Eastern Standard Time":20261204T090400
+END:VEVENT
+BEGIN:VEVENT
+UID:dt-unknown-tz-3
+SUMMARY:Unknown Custom TZ Fallback
+DTSTART;TZID="";TZID="Custom/Nonexistent_Zone":20261204T140430
+END:VEVENT
+END:VCALENDAR
+"""
+    ae_events = parse_ics_events(apple_exchange_ics)
+    assert [e.uid for e in ae_events] == ["dt-explicit-1", "dt-win-2", "dt-unknown-tz-3"]
+    assert ae_events[0].start_utc == datetime(2026, 12, 4, 14, 3, 0, tzinfo=UTC)
+    assert ae_events[1].start_utc == datetime(2026, 12, 4, 14, 4, 0, tzinfo=UTC)
 
 
 def test_http_wait_for_touch_presence_and_calendar_cli(
@@ -385,6 +419,36 @@ def test_usb_wait_for_touch_and_calendar_edge_cases(
         drv = UsbHidLampDriver(mock, step_delay_s=0.0)
         res = drv.wait_for_touch(timeout_s=0.2, poll_interval_s=0.01)
         assert res["decision"] == expected_decision
+
+    # Power-tap while dimmed <= 20% (15%) MUST approve, not misclassify as slider_down!
+    low_bri_mock = MockHIDBackend()
+    low_calls = 0
+
+    def low_bri_responder(opcode: int, payload: bytes, seq: int) -> list[bytes]:
+        nonlocal low_calls
+        if opcode == OPCODE_GET_STATE:
+            low_calls += 1
+            reply = build_frame(OPCODE_GET_STATE, bytes([1, 80, 15]), seq=seq)
+            if low_calls == 1:
+                # User taps power button -> power toggles 1 -> 0 while brightness stays 15
+                return [reply, build_frame(OPCODE_EVENT_STATE, bytes([0, 80, 15]), seq=0x55)]
+            return [reply]
+        if opcode == OPCODE_SET_STATE and len(payload) == 3:
+            return [build_frame(OPCODE_ACK, b"", seq=seq)]
+        return []
+
+    low_bri_mock.set_responder(low_bri_responder)
+    low_res = UsbHidLampDriver(low_bri_mock, step_delay_s=0.0).wait_for_touch(
+        timeout_s=0.2, poll_interval_s=0.01
+    )
+    assert low_res["decision"] == "approved"
+    assert low_res["gesture"] == "power_tap"
+
+    low_calls = 0
+    pulsed_res = UsbHidLampDriver(low_bri_mock, step_delay_s=0.002).wait_for_touch(
+        timeout_s=0.2, poll_interval_s=0.01
+    )
+    assert pulsed_res["decision"] == "approved"
 
     with pytest.raises(RuntimeError, match="standalone Pigweed"):
         UsbHidLampDriver(MockHIDBackend()).configure_presence(enabled=True)

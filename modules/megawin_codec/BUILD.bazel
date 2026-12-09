@@ -14,9 +14,9 @@ cc_library(
 
 pw_cc_test(
     name = "megawin_codec_test",
-    srcs = [
-        "megawin_codec_test.cc",
-        "//modules/test_support:unit_test.h",
+    srcs = ["megawin_codec_test.cc"],
+    deps = [
+        ":megawin_codec",
+        "//modules/test_support",
     ],
-    deps = [":megawin_codec"],
 )

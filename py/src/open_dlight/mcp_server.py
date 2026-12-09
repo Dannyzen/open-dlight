@@ -9,6 +9,7 @@ import time
 from dataclasses import dataclass
 from typing import IO, Any, Protocol
 
+from . import __version__
 from .usb_hid import DLightUsbClient, HIDBackend
 
 MIN_KELVIN = 2600
@@ -294,7 +295,10 @@ class StandaloneHttpLampDriver:
                     headers={"Content-Type": "application/json", "Connection": "keep-alive"},
                 )
                 r = conn.getresponse()
-                last_resp = json.loads(r.read().decode("utf-8"))
+                raw_text = r.read().decode("utf-8", errors="replace")
+                if r.status >= 400:
+                    raise RuntimeError(f"POST /api/state failed with HTTP {r.status}: {raw_text}")
+                last_resp = json.loads(raw_text)
                 frames_sent += 1
                 if i < total_steps and dt > 0:
                     time.sleep(dt)
@@ -342,6 +346,7 @@ class StandaloneHttpLampDriver:
                 decision = "rejected" if gesture == "slider_down" else "approved"
                 if decision == "approved":
                     self.signal_event("task_complete_cool_chime", cycles=1)
+                    time.sleep(min(0.4, max(0.02, float(timeout_s) * 0.2)))
                 break
 
         restored = self.set_light(
@@ -564,11 +569,16 @@ class UsbHidLampDriver:
             step = max(0.01, float(poll_interval_s))
             decision = "timeout"
             gesture = "none"
+            pulse_high = True
+            cur_expected_on = base_on
 
             while time.monotonic() < deadline:
                 for frm in client.poll_frames(step):
                     if frm.opcode == OPCODE_EVENT_STATE and frm.crc_valid:
-                        if frm.brightness is not None and frm.brightness <= 20:
+                        if frm.power is not None and bool(frm.power) != cur_expected_on:
+                            decision = "approved"
+                            gesture = "power_tap"
+                        elif frm.brightness is not None and frm.brightness <= 20:
                             decision = "rejected"
                             gesture = "slider_down"
                         else:
@@ -577,6 +587,18 @@ class UsbHidLampDriver:
                         break
                 if decision != "timeout":
                     break
+                if self._step_delay_s > 0:
+                    client.set_state(
+                        power=True,
+                        brightness=85 if pulse_high else 25,
+                        color_temp_raw=100,
+                    )
+                    cur_expected_on = True
+                    pulse_high = not pulse_high
+
+            if decision == "approved" and self._step_delay_s > 0:
+                client.set_state(power=True, brightness=95, color_temp_raw=0)
+                time.sleep(min(0.25, self._step_delay_s * 2.0))
 
             client.set_state(power=base_on, brightness=base_bri, color_temp_raw=base_slider)
             return {"decision": decision, "gesture": gesture, "transport": "usb_hid_0x55aa"}
@@ -750,7 +772,7 @@ class McpStdioServer:
                 "result": {
                     "protocolVersion": proto_ver,
                     "capabilities": {"tools": {}, "resources": {}, "prompts": {}},
-                    "serverInfo": {"name": "open-dlight", "version": "0.2.0"},
+                    "serverInfo": {"name": "open-dlight", "version": __version__},
                 },
             }
 
@@ -840,7 +862,17 @@ class McpStdioServer:
             line = raw_line.strip()
             if not line:
                 continue
-            msg: dict[str, Any] = json.loads(line)
+            try:
+                msg: dict[str, Any] = json.loads(line)
+            except json.JSONDecodeError as exc:
+                err_resp = {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+                writer.write(json.dumps(err_resp, separators=(",", ":")) + "\n")
+                writer.flush()
+                continue
             resp = self.handle_message(msg)
             if resp is not None:
                 writer.write(json.dumps(resp, separators=(",", ":")) + "\n")

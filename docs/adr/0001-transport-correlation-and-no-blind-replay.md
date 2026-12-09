@@ -8,4 +8,4 @@ Stock LAN TCP (`:3333`) requests are unframed UTF-8 JSON without reliable `comma
 ## Decision
 1. Transport layers never blindly replay written command bytes on read failures.
 2. USB HID requests correlate against `(expect_opcode, sent_seq)` by default, with explicit `match_seq=False` only for multi-frame device-sequenced responses (`0x0714`).
-3. On Pigweed ESP32 firmware, all host/BLE/Wi-Fi RPCs run over `pw_hdlc` + `pw_rpc` with deterministic `call_id` correlation.
+3. On standalone Pigweed ESP32 firmware, host/LAN requests run over HTTP JSON (`:3380`), Google Home TCP (`:3333`) with strict `commandId` + `deviceId` verification, and `pw_protobuf` (`proto/dlight/v1/dlight.proto`) schemas.

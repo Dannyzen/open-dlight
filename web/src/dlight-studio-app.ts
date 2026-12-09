@@ -147,9 +147,12 @@ export class DLightStudioApp extends LitElement {
   @state() private declare otaUrl: string;
   @state() private declare statusLog: string;
   @state() private declare backupReady: boolean;
+  @state() private declare backupMac: string;
 
   private controller: DLightWebHidController | null = null;
-  private installer: WebInstallerWorkflow | null = null;
+  private partitionBinBytes: Uint8Array | null = null;
+  private appBinBytes: Uint8Array | null = null;
+  private restoreBinBytes: Uint8Array | null = null;
 
   public constructor() {
     super();
@@ -168,62 +171,122 @@ export class DLightStudioApp extends LitElement {
     this.otaUrl = "";
     this.statusLog = "Ready. Leave 24V unplugged unless using an ADuM3160 USB isolator.";
     this.backupReady = false;
+    this.backupMac = "";
   }
 
-  private async runWebSerialBackup(): Promise<void> {
+  private async withWebSerialBootloader<T>(
+    fn: (adapter: EspBootloaderLike) => Promise<T>,
+  ): Promise<T | null> {
     const nav = navigator as unknown as {
       serial?: { requestPort(): Promise<ConstructorParameters<typeof Transport>[0]> };
     };
     if (!nav.serial) {
       this.statusLog = "WebSerial requires Chrome or Edge on desktop.";
-      return;
+      return null;
     }
     const serialPort = await nav.serial.requestPort();
     const transport = new Transport(serialPort, true);
-    const loader = new ESPLoader({
-      transport,
-      baudrate: 460800,
-      romBaudrate: 115200,
-    });
-    await loader.main();
+    try {
+      const loader = new ESPLoader({
+        transport,
+        baudrate: 460800,
+        romBaudrate: 115200,
+      });
+      await loader.main();
+      const adapter: EspBootloaderLike = {
+        readMac: async () => await loader.chip.readMac(loader),
+        readFlash: async (offset, size) => await loader.readFlash(offset, size),
+        writeFlashRegions: async (regions) => {
+          await loader.writeFlash({
+            fileArray: regions.map((r) => ({
+              address: r.offset,
+              data: r.data,
+            })),
+            flashSize: "4MB",
+            flashMode: "dio",
+            flashFreq: "40m",
+            eraseAll: false,
+            compress: true,
+          });
+        },
+      };
+      return await fn(adapter);
+    } finally {
+      await transport.disconnect().catch(() => undefined);
+    }
+  }
 
-    const adapter: EspBootloaderLike = {
-      readMac: async () => await loader.chip.readMac(loader),
-      readFlash: async (offset, size) => await loader.readFlash(offset, size),
-      writeFlashRegions: async (regions) => {
-        await loader.writeFlash({
-          fileArray: regions.map((r) => ({
-            address: r.offset,
-            data: r.data,
-          })),
-          flashSize: "4MB",
-          flashMode: "dio",
-          flashFreq: "40m",
-          eraseAll: false,
-          compress: true,
-        });
-      },
-    };
+  private async runWebSerialBackup(): Promise<void> {
+    try {
+      await this.withWebSerialBootloader(async (adapter) => {
+        const wf = new WebInstallerWorkflow(adapter);
+        this.statusLog = "Reading 4 MiB factory ESP32 flash via esptool-js...";
+        const backup = await wf.captureFactoryBackup();
 
-    const wf = new WebInstallerWorkflow(adapter);
-    this.statusLog = "Reading 4 MiB factory ESP32 flash via esptool-js...";
-    const backup = await wf.captureFactoryBackup();
+        const copy = new Uint8Array(backup.flashBytes.byteLength);
+        copy.set(backup.flashBytes);
+        const blob = new Blob([copy.buffer], { type: "application/octet-stream" });
+        const url = URL.createObjectURL(blob);
+        const link = document.createElement("a");
+        link.href = url;
+        link.download = `dlight_${backup.macAddress.replace(/:/g, "")}_factory_4mb.bin`;
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
 
-    const copy = new Uint8Array(backup.flashBytes.byteLength);
-    copy.set(backup.flashBytes);
-    const blob = new Blob([copy.buffer], { type: "application/octet-stream" });
-    const url = URL.createObjectURL(blob);
-    const link = document.createElement("a");
-    link.href = url;
-    link.download = `dlight_${backup.macAddress.replace(/:/g, "")}_factory_4mb.bin`;
-    link.click();
-    URL.revokeObjectURL(url);
+        await wf.confirmBackupDownloaded(backup.flashBytes);
+        this.backupReady = wf.isFlashUnlocked;
+        this.backupMac = backup.macAddress;
+        this.restoreBinBytes = backup.flashBytes;
+        this.statusLog = `Verified 4 MiB factory backup for ${backup.macAddress} (SHA-256: ${backup.sha256.slice(0, 16)}...).`;
+      });
+    } catch (err) {
+      this.statusLog = `WebSerial backup error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
 
-    await wf.confirmBackupDownloaded(backup.flashBytes);
-    this.installer = wf;
-    this.backupReady = wf.isFlashUnlocked;
-    this.statusLog = `Verified 4 MiB factory backup (SHA-256: ${backup.sha256.slice(0, 16)}...).`;
-    void this.installer;
+  private async runWebSerialFlash(): Promise<void> {
+    if (!this.backupReady || !this.restoreBinBytes) {
+      this.statusLog = "Complete Step 1 (4 MiB factory backup) before flashing.";
+      return;
+    }
+    if (!this.partitionBinBytes || !this.appBinBytes) {
+      this.statusLog = "Select both partition-table.bin and open_dlight_ged7.bin first.";
+      return;
+    }
+    const partBytes = this.partitionBinBytes;
+    const appBytes = this.appBinBytes;
+    const savedBackup = this.restoreBinBytes;
+    try {
+      await this.withWebSerialBootloader(async (adapter) => {
+        const wf = new WebInstallerWorkflow(adapter);
+        await wf.captureFactoryBackup();
+        await wf.confirmBackupDownloaded(savedBackup);
+        this.statusLog = "Flashing partition table (0x8000) and app image (0x20000)...";
+        await wf.flashPigweed(partBytes, appBytes);
+        this.statusLog = "ROM bootloader flash complete! Power-cycle the lamp to boot.";
+      });
+    } catch (err) {
+      this.statusLog = `WebSerial flash error: ${err instanceof Error ? err.message : String(err)}`;
+    }
+  }
+
+  private async runWebSerialRestore(): Promise<void> {
+    if (!this.restoreBinBytes) {
+      this.statusLog = "Select a 4,194,304-byte factory backup .bin file first.";
+      return;
+    }
+    const image = this.restoreBinBytes;
+    try {
+      await this.withWebSerialBootloader(async (adapter) => {
+        const mac = this.backupMac || (await adapter.readMac());
+        const wf = new WebInstallerWorkflow(adapter);
+        this.statusLog = `Restoring full 4 MiB factory flash to ${mac}...`;
+        await wf.restoreFactoryImage(image, mac);
+        this.statusLog = `Restored 4 MiB factory image cleanly on ${mac}!`;
+      });
+    } catch (err) {
+      this.statusLog = `WebSerial restore error: ${err instanceof Error ? err.message : String(err)}`;
+    }
   }
 
   private async connectWebHid(): Promise<void> {
@@ -268,18 +331,26 @@ export class DLightStudioApp extends LitElement {
         }
       });
       await ctrl.connect();
-      this.controller = ctrl;
-      this.connected = true;
-      this.deviceInfo = await ctrl.getDeviceInfo();
-      const espInfo = await ctrl.queryEsp32Info();
-      this.esp32SwVersion = String(espInfo["swVersion"] ?? "");
-      const st = await ctrl.getState();
-      this.power = st.power ?? false;
-      this.brightness = st.brightness ?? 50;
-      this.warmth = st.colorTempRaw ?? 50;
-      this.statusLog = `Connected to ${this.deviceInfo.model} (MAC ${this.deviceInfo.macAddress}, ESP32 SW ${this.esp32SwVersion || "unknown"})`;
-      this.wifiStatusLog =
-        "USB tunnel ready! Click 'Reboot ESP32 & Read IP' to read current Wi-Fi IP (~5s), or enter SSID + Password and click 'Provision Wi-Fi Over USB'.";
+      try {
+        const info = await ctrl.getDeviceInfo();
+        const st = await ctrl.getState();
+        const espInfo = await ctrl.tryQueryEsp32Info(2000);
+        this.controller = ctrl;
+        this.deviceInfo = info;
+        this.esp32SwVersion = String(espInfo?.["swVersion"] ?? "standalone");
+        this.power = st.power ?? false;
+        this.brightness = st.brightness ?? 50;
+        this.warmth = st.colorTempRaw ?? 50;
+        this.connected = true;
+        this.statusLog = `Connected to ${info.model} (MAC ${info.macAddress}, ESP32 SW ${this.esp32SwVersion || "standalone"})`;
+        this.wifiStatusLog =
+          "USB tunnel ready! Click 'Reboot ESP32 & Read IP' to read current Wi-Fi IP (~5s), or enter SSID + Password and click 'Provision Wi-Fi Over USB'.";
+      } catch (innerErr) {
+        await ctrl.disconnect().catch(() => undefined);
+        this.controller = null;
+        this.connected = false;
+        throw innerErr;
+      }
     } catch (err) {
       this.statusLog = `WebHID connection error: ${err instanceof Error ? err.message : String(err)}`;
     }
@@ -474,9 +545,49 @@ export class DLightStudioApp extends LitElement {
         <button @click=${() => void this.runWebSerialBackup()}>
           Step 1: Dump &amp; Download 4 MiB Factory Backup (WebSerial)
         </button>
-        <button ?disabled=${!this.backupReady}>
-          Step 2: Flash Open Pigweed Dual-OTA Image
-        </button>
+        <div class="row">
+          <label>
+            partition-table.bin
+            <input
+              type="file"
+              accept=".bin"
+              @change=${async (e: Event) => {
+                const f = (e.target as HTMLInputElement).files?.[0];
+                this.partitionBinBytes = f ? new Uint8Array(await f.arrayBuffer()) : null;
+              }}
+            />
+          </label>
+          <label>
+            open_dlight_ged7.bin
+            <input
+              type="file"
+              accept=".bin"
+              @change=${async (e: Event) => {
+                const f = (e.target as HTMLInputElement).files?.[0];
+                this.appBinBytes = f ? new Uint8Array(await f.arrayBuffer()) : null;
+              }}
+            />
+          </label>
+          <button ?disabled=${!this.backupReady} @click=${() => void this.runWebSerialFlash()}>
+            Step 2: Flash ROM Bootloader Partition + App Image
+          </button>
+        </div>
+        <div class="row">
+          <label>
+            4 MiB Factory Backup (.bin)
+            <input
+              type="file"
+              accept=".bin"
+              @change=${async (e: Event) => {
+                const f = (e.target as HTMLInputElement).files?.[0];
+                this.restoreBinBytes = f ? new Uint8Array(await f.arrayBuffer()) : null;
+              }}
+            />
+          </label>
+          <button @click=${() => void this.runWebSerialRestore()}>
+            Step 3: Restore Verified 4 MiB Factory Image
+          </button>
+        </div>
       </div>
     `;
   }

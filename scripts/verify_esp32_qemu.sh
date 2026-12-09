@@ -143,7 +143,7 @@ assert gh_resp["status"] == "SUCCESS"
 assert gh_resp["states"]["brightness"] == 77
 assert gh_resp["states"]["color"]["temperature"] == 3600
 
-# Verify v0.4.0 Tap-to-Approve (/api/touch) & Sit-to-Wake Presence (/api/presence)!
+# Verify Tap-to-Approve (/api/touch) & Sit-to-Wake Presence (/api/presence)!
 with urllib.request.urlopen("http://127.0.0.1:13380/api/touch?simulate_gesture=power_tap", timeout=2.0) as r:
     t_resp = json.loads(r.read().decode("utf-8"))
 print("QEMU GET /api/touch ->", json.dumps(t_resp))

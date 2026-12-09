@@ -4,8 +4,8 @@
 
 | Version | Supported |
 | ------- | --------- |
-| `0.4.x` | Yes |
-| `< 0.4` | Upgrade via `open-dlight wifi-ota` or `open-dlight install` |
+| `0.5.x` | Yes |
+| `< 0.5` | Upgrade via `open-dlight wifi-ota` or `open-dlight usb-ota` |
 
 ## Reporting a Vulnerability
 

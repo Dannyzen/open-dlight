@@ -6,6 +6,7 @@
 
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <span>
@@ -14,6 +15,11 @@
 #include "modules/megawin_codec/megawin_codec.h"
 
 namespace open_dlight::rpc {
+
+inline constexpr const char* kOpenDLightVersion = "0.5.3";
+inline constexpr uint8_t kOpenDLightVerMajor = 0U;
+inline constexpr uint8_t kOpenDLightVerMinor = 5U;
+inline constexpr uint8_t kOpenDLightVerPatch = 3U;
 
 class MegawinTxSink {
  public:
@@ -45,7 +51,12 @@ class OtaRollbackGuard {
         deadline_ms_(deadline_ms) {}
 
   [[nodiscard]] bool is_pending_verify() const noexcept {
-    return pending_verify_;
+    return pending_verify_.load(std::memory_order_acquire);
+  }
+
+  void Arm(bool pending_verify, uint32_t deadline_ms = 60000U) noexcept {
+    deadline_ms_ = deadline_ms;
+    pending_verify_.store(pending_verify, std::memory_order_release);
   }
 
   bool ConfirmImage() noexcept;
@@ -53,7 +64,7 @@ class OtaRollbackGuard {
 
  private:
   BootPartitionControl* control_;
-  bool pending_verify_;
+  std::atomic<bool> pending_verify_;
   uint32_t deadline_ms_;
 };
 
@@ -93,6 +104,8 @@ class DLightCoordinator {
   bool OnMegawinRxBytes(std::span<const uint8_t> rx_bytes) noexcept;
 
   void SetMacHex12(const char* mac_hex12) noexcept;
+  void SetDeviceIdentity(const char* device_id,
+                         const char* hw_version) noexcept;
 
  private:
   void EmitFrame(uint16_t opcode,
@@ -107,6 +120,8 @@ class DLightCoordinator {
   megawin::StreamDecoder decoder_{};
   uint8_t next_seq_ = 1;
   char mac_hex12_[13] = "000000000000";
+  char device_id_[24] = "";
+  char hw_version_[8] = "1.2";
 };
 
 struct GoogleHomeIdentity {
@@ -126,14 +141,15 @@ struct GoogleHomeIdentity {
     std::span<uint8_t> out_json) noexcept;
 
 // Processes a raw UTF-8 JSON request on TCP :3333 (`QUERY_DEVICE_INFO`,
-// `QUERY_DEVICE_STATES`, `EXECUTE`), validating `deviceId == id.device_id`
+// `QUERY_DEVICE_STATES`, `EXECUTE`, `UPDATE`), validating `deviceId == id.device_id`
 // fail-closed and writing the 4-byte big-endian length-prefixed JSON reply.
 [[nodiscard]] size_t HandleGoogleHomeTcpRequest(
     std::span<const uint8_t> req_json,
     const GoogleHomeIdentity& id,
     DLightCoordinator& coordinator,
     std::span<uint8_t> out_framed,
-    bool& out_state_changed) noexcept;
+    bool& out_state_changed,
+    bool* out_is_update = nullptr) noexcept;
 
 // Builds an RFC 6762 mDNS response packet advertising:
 //   - PTR `_ged7._tcp.local.` -> `GLAMP_<device_id>._ged7._tcp.local.`
@@ -162,6 +178,7 @@ class TouchGestureTracker {
   void RecordPowerTap() noexcept;
   void RecordPinholeTap() noexcept;
   void RecordBrightnessSlide(uint8_t prev_bri, uint8_t new_bri) noexcept;
+  void RecordKelvinSlide(uint8_t prev_slider, uint8_t new_slider) noexcept;
   void RecordSimulated(TouchGesture g) noexcept;
 
   [[nodiscard]] uint32_t touch_seq() const noexcept { return touch_seq_; }
@@ -224,7 +241,13 @@ enum class PresenceAction : uint8_t {
 
 class PresenceAutoWakeEngine {
  public:
-  void Configure(const PresenceConfig& cfg) noexcept { cfg_ = cfg; }
+  void Configure(const PresenceConfig& cfg) noexcept {
+    if (!cfg.enabled || !cfg_.enabled) {
+      present_ = false;
+      suppressed_until_departure_ = false;
+    }
+    cfg_ = cfg;
+  }
   [[nodiscard]] const PresenceConfig& config() const noexcept { return cfg_; }
   [[nodiscard]] bool is_present() const noexcept { return present_; }
   [[nodiscard]] int8_t last_rssi_dbm() const noexcept { return last_rssi_dbm_; }

@@ -265,7 +265,21 @@ describe("WebHID Controller & Fail-Closed WebSerial Installer", () => {
     await expect(
       silentCtrl.request(OPCODE_GET_STATE, new Uint8Array(), OPCODE_GET_STATE, true, undefined, 25),
     ).rejects.toThrow(/Timed out/);
+    expect(await silentCtrl.tryQueryEsp32Info(25)).toBeNull();
     expect(await silentCtrl.rebootAndAwaitIp(25)).toBeNull();
+
+    // Verify optional inter-report Megawin FIFO pacing in DLightWebHidController
+    const stamps: number[] = [];
+    const pacedPort = new FakeWebHidPort();
+    const origSend = pacedPort.sendReport.bind(pacedPort);
+    pacedPort.sendReport = async (rid: number, d: Uint8Array): Promise<void> => {
+      stamps.push(Date.now());
+      await origSend(rid, d);
+    };
+    const pacedCtrl = new DLightWebHidController(pacedPort, { reportPaceMs: 8 });
+    await pacedCtrl.connect();
+    await pacedCtrl.queryEsp32Info();
+    expect(stamps.length).toBeGreaterThanOrEqual(3);
   });
 
   it("enforces fail-closed 4 MiB backup-before-flash and lossless restore in WebSerial workflow", async () => {

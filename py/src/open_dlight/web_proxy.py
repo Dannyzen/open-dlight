@@ -58,6 +58,7 @@ def probe_lamp_ip_udp(*, timeout_s: float = 1.0) -> str | None:
 def create_lamp_proxy_server(cfg: LampReverseProxyConfig) -> ThreadingHTTPServer:
     """Create a thread-safe HTTP reverse proxy that fail-closes admin/OTA routes."""
     lock = threading.Lock()
+    rediscovery_lock = threading.Lock()
     state = {"target_host": cfg.target_host}
 
     def _forward_once(
@@ -85,11 +86,18 @@ def create_lamp_proxy_server(cfg: LampReverseProxyConfig) -> ThreadingHTTPServer
         except OSError:
             if not cfg.enable_lan_rediscovery:
                 raise
-            new_ip = probe_lamp_ip_udp(timeout_s=1.0)
+            with rediscovery_lock:
+                with lock:
+                    latest_host = state["target_host"]
+                if latest_host != cur_host:
+                    new_ip: str | None = latest_host
+                else:
+                    new_ip = probe_lamp_ip_udp(timeout_s=1.0)
+                    if new_ip:
+                        with lock:
+                            state["target_host"] = new_ip
             if not new_ip:
                 raise
-            with lock:
-                state["target_host"] = new_ip
             return _forward_once(new_ip, method, path_and_query, body)
 
     class ProxyHandler(BaseHTTPRequestHandler):
@@ -122,7 +130,10 @@ def create_lamp_proxy_server(cfg: LampReverseProxyConfig) -> ThreadingHTTPServer
 
             body: bytes | None = None
             if method == "POST":
-                raw_len = int(self.headers.get("Content-Length", "0"))
+                try:
+                    raw_len = int(self.headers.get("Content-Length", "0"))
+                except ValueError:
+                    raw_len = -1
                 if raw_len <= 0 or raw_len > MAX_PROXY_BODY_BYTES:
                     self._send_bytes(
                         400,
@@ -146,4 +157,6 @@ def create_lamp_proxy_server(cfg: LampReverseProxyConfig) -> ThreadingHTTPServer
         def do_POST(self) -> None:
             self._handle("POST")
 
-    return ThreadingHTTPServer((cfg.listen_host, cfg.listen_port), ProxyHandler)
+    srv = ThreadingHTTPServer((cfg.listen_host, cfg.listen_port), ProxyHandler)
+    srv.daemon_threads = True
+    return srv

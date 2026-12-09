@@ -9,6 +9,9 @@ namespace open_dlight::lighting {
 namespace {
 
 TEST(LightingEngineTest, OffSafeStagingDoesNotForceLampOn) {
+  ComputedState default_state{};
+  EXPECT_EQ(default_state.slider_0_100, LightingEngine::KelvinToSlider(4000));
+
   LightingEngine engine;
   EXPECT_FALSE(engine.state().on);
 
@@ -116,6 +119,11 @@ TEST(LightingEngineTest, ThermalEnvelopeAndTemporalWaveformsRestoreBaseline) {
   EXPECT_TRUE(engine.Tick(100).warm_pwm_permille > 0);
   (void)engine.StartWaveform(WaveformKind::kPomodoroWarmdown, 2800, 70, 2000, 1);
   EXPECT_TRUE(engine.Tick(1000).color_temp_kelvin < 5600);
+  const auto warm_done = engine.Tick(1000);
+  EXPECT_EQ(warm_done.active_waveform, WaveformKind::kNone);
+  EXPECT_TRUE(warm_done.on);
+  EXPECT_EQ(warm_done.color_temp_kelvin, static_cast<uint16_t>(2800));
+  EXPECT_EQ(warm_done.brightness_pct, static_cast<uint8_t>(70));
   (void)engine.StartWaveform(WaveformKind::kSunrise, 5200, 90, 1000, 1);
   const auto sun_done = engine.Tick(1000);
   EXPECT_EQ(sun_done.active_waveform, WaveformKind::kNone);

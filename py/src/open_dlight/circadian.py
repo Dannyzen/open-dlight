@@ -21,13 +21,13 @@ class CircadianTarget:
 def kelvin_to_slider(kelvin: int) -> int:
     """Map Kelvin [2600..6000] to raw Megawin slider [0=6000K Cool .. 100=2600K Warm]."""
     clamped = max(MIN_KELVIN, min(MAX_KELVIN, kelvin))
-    return round(((MAX_KELVIN - clamped) * 100) / (MAX_KELVIN - MIN_KELVIN))
+    return ((MAX_KELVIN - clamped) * 100 + 1700) // (MAX_KELVIN - MIN_KELVIN)
 
 
 def slider_to_kelvin(slider: int) -> int:
     """Map raw Megawin slider [0=6000K Cool .. 100=2600K Warm] to Kelvin [2600..6000]."""
     clamped = max(0, min(100, slider))
-    return MAX_KELVIN - round((clamped * (MAX_KELVIN - MIN_KELVIN)) / 100)
+    return MAX_KELVIN - ((clamped * (MAX_KELVIN - MIN_KELVIN) + 50) // 100)
 
 
 def compute_circadian_target(

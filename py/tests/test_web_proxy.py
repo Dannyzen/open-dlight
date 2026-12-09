@@ -143,6 +143,13 @@ def test_web_proxy_upstream_unreachable_rediscovery_and_cli(
         r400 = conn.getresponse()
         _ = r400.read()
         assert r400.status == 400
+
+        conn.putrequest("POST", "/api/state")
+        conn.putheader("Content-Length", "bogus")
+        conn.endheaders()
+        rbogus = conn.getresponse()
+        _ = rbogus.read()
+        assert rbogus.status == 400
         conn.close()
     finally:
         proxy.shutdown()
