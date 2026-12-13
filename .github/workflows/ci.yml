@@ -7,7 +7,9 @@ on:
       - "feat/**"
       - "fix/**"
       - "chore/**"
+      - "renovate/**"
   pull_request:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -125,3 +127,29 @@ jobs:
             targets/host_simulator/main.cc \
             -o /tmp/open_dlight_ci/host_simulator
           /tmp/open_dlight_ci/host_simulator
+
+  bazel-pigweed:
+    name: Bazel Bzlmod & Pigweed HEAD
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - name: Cache Bazel repository & disk caches
+        uses: actions/cache@v6
+        with:
+          path: |
+            ~/.cache/bazel-repo
+            ~/.cache/bazel-disk
+          key: bazel-${{ runner.os }}-${{ hashFiles('.bazelversion', 'MODULE.bazel', 'MODULE.bazel.lock') }}
+          restore-keys: |
+            bazel-${{ runner.os }}-
+      - name: Run Bazel unit tests & build targets with Pigweed host_clang
+        run: |
+          ./bazelw test \
+            --repository_cache="${HOME}/.cache/bazel-repo" \
+            --disk_cache="${HOME}/.cache/bazel-disk" \
+            --test_output=errors \
+            //:unit_tests
+          ./bazelw build \
+            --repository_cache="${HOME}/.cache/bazel-repo" \
+            --disk_cache="${HOME}/.cache/bazel-disk" \
+            //:simulator //proto/dlight/v1:all
