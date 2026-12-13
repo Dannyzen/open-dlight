@@ -55,20 +55,21 @@ jobs:
           RENOVATE_ONBOARDING: "false"
           RENOVATE_GIT_AUTHOR: "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
 
-      - name: Arm squash auto-merge & dispatch CI for open Renovate PRs
+      - name: Arm squash auto-merge, run CI & mirror required status checks
         if: ${{ inputs.dry_run != true }}
         env:
           GH_TOKEN: ${{ secrets.RENOVATE_TOKEN || secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
           prs="$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --json number,headRefName,headRefOid,autoMergeRequest)"
-          count="$(printf '%s' "${prs}" | jq '[.[] | select(.headRefName | startswith("renovate/"))] | length')"
-          if [[ "${count}" -eq 0 ]]; then
+          mapfile -t renovate_prs < <(printf '%s' "${prs}" | jq -c '.[] | select(.headRefName | startswith("renovate/"))')
+          if [[ "${#renovate_prs[@]}" -eq 0 ]]; then
             echo "No open Renovate PRs require CI dispatch or auto-merge."
             exit 0
           fi
 
-          printf '%s' "${prs}" | jq -c '.[] | select(.headRefName | startswith("renovate/"))' | while IFS= read -r pr; do
+          any_ci_failed=0
+          for pr in "${renovate_prs[@]}"; do
             num="$(printf '%s' "${pr}" | jq -r '.number')"
             branch="$(printf '%s' "${pr}" | jq -r '.headRefName')"
             oid="$(printf '%s' "${pr}" | jq -r '.headRefOid')"
@@ -81,14 +82,67 @@ jobs:
               echo "Squash auto-merge already armed on PR #${num} (${branch})."
             fi
 
-            # PRs created by GITHUB_TOKEN suppress automatic `pull_request` events;
-            # dispatch `ci.yml` against the Renovate branch so all required status
-            # checks run against HEAD and trigger GitHub auto-merge upon passing.
-            checks_count="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${oid}/check-runs" --jq '.total_count')"
+            # PRs created/updated by GITHUB_TOKEN suppress `pull_request` workflows
+            # (marking them `action_required`), and `workflow_dispatch` CheckSuites
+            # are excluded from GitHub's PR `statusCheckRollup`. Dispatch `ci.yml`
+            # on the Renovate branch, wait for all 7 CI jobs to finish, and mirror
+            # each CheckRun conclusion onto commit statuses (`github-actions` /
+            # `app_id: 15368`) so branch protection evaluates every required check
+            # and triggers native squash auto-merge on green.
+            checks_count="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${oid}/check-runs" --jq '[.check_runs[] | select(.app.id == 15368)] | length')"
+            run_id=""
             if [[ "${checks_count}" -eq 0 ]]; then
               echo "Dispatching CI workflow for PR #${num} (${branch} @ ${oid})..."
               gh workflow run ci.yml --repo "${GITHUB_REPOSITORY}" --ref "${branch}"
+              for _ in {1..20}; do
+                run_id="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml --commit "${oid}" --event workflow_dispatch --limit 1 --json databaseId --jq '.[0].databaseId // empty')"
+                if [[ -n "${run_id}" ]]; then
+                  break
+                fi
+                sleep 2
+              done
             else
-              echo "PR #${num} (${oid}) already has ${checks_count} check-run(s)."
+              run_id="$(gh run list --repo "${GITHUB_REPOSITORY}" --workflow ci.yml --commit "${oid}" --limit 5 --json databaseId,conclusion --jq '[.[] | select(.conclusion != "action_required")][0].databaseId // empty')"
             fi
+
+            if [[ -z "${run_id}" ]]; then
+              echo "ERROR: Could not locate active CI workflow run for ${branch} @ ${oid}" >&2
+              exit 1
+            fi
+
+            echo "Waiting for CI run ${run_id} (${branch} @ ${oid}) to complete..."
+            if ! gh run watch "${run_id}" --repo "${GITHUB_REPOSITORY}" --exit-status; then
+              echo "CI run ${run_id} reported failures for PR #${num}; mirroring failed statuses to keep PR blocked."
+              any_ci_failed=1
+            fi
+
+            check_runs="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${oid}/check-runs" --jq '[.check_runs[] | select(.app.id == 15368)]')"
+            cr_len="$(printf '%s' "${check_runs}" | jq 'length')"
+            if [[ "${cr_len}" -lt 7 ]]; then
+              echo "ERROR: Expected at least 7 CI check-runs on ${oid}, found ${cr_len}" >&2
+              exit 1
+            fi
+
+            while IFS= read -r cr; do
+              name="$(printf '%s' "${cr}" | jq -r '.name')"
+              conclusion="$(printf '%s' "${cr}" | jq -r '.conclusion // "failure"')"
+              html_url="$(printf '%s' "${cr}" | jq -r '.html_url')"
+              if [[ "${conclusion}" == "success" ]]; then
+                state="success"
+                desc="CI check passed (${run_id})"
+              else
+                state="failure"
+                desc="CI check ${conclusion} (${run_id})"
+              fi
+              gh api -X POST "repos/${GITHUB_REPOSITORY}/statuses/${oid}" \
+                -f state="${state}" \
+                -f context="${name}" \
+                -f description="${desc}" \
+                -f target_url="${html_url}" >/dev/null
+              echo "Mirrored status [${state}] ${name}"
+            done < <(printf '%s' "${check_runs}" | jq -c '.[]')
           done
+
+          if [[ "${any_ci_failed}" -ne 0 ]]; then
+            exit 1
+          fi
