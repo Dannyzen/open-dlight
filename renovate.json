@@ -29,5 +29,18 @@
     ],
     "groupName": "all dependencies",
     "groupSlug": "all"
-  }
+  },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "managerFilePatterns": [
+        "/^MODULE\\.bazel$/"
+      ],
+      "matchStrings": [
+        "git_override\\(\\s*module_name\\s*=\\s*\"(?<depName>[^\"]+)\",\\s*commit\\s*=\\s*\"(?<currentDigest>[0-9a-f]{40})\",\\s*remote\\s*=\\s*\"(?<packageName>[^\"]+)\",?\\s*\\)"
+      ],
+      "datasourceTemplate": "git-refs",
+      "currentValueTemplate": "main"
+    }
+  ]
 }

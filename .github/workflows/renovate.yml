@@ -35,11 +35,11 @@ jobs:
         run: |
           set -euo pipefail
           # Default GITHUB_TOKEN lacks the `workflows` OAuth scope required to push
-          # edits under `.github/workflows/**`. Force-disable the `github-actions`
-          # manager only when running without a custom RENOVATE_TOKEN so grouped
-          # dependency PRs never hit a push-permission rejection.
+          # edits under `.github/workflows/**`. Restrict `enabledManagers` to exclude
+          # `github-actions` only when running without a custom RENOVATE_TOKEN so
+          # grouped dependency PRs never hit a push-permission rejection.
           if [[ "${HAS_CUSTOM_TOKEN}" != "true" ]]; then
-            echo 'RENOVATE_FORCE={"github-actions":{"enabled":false}}' >> "${GITHUB_ENV}"
+            echo 'RENOVATE_ENABLED_MANAGERS=["bazel-module","bazelisk","cargo","npm","pep621","custom.regex"]' >> "${GITHUB_ENV}"
           fi
           if [[ "${IS_DRY_RUN}" == "true" ]]; then
             echo "RENOVATE_DRY_RUN=full" >> "${GITHUB_ENV}"
