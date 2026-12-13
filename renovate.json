@@ -25,7 +25,7 @@
     "enabled": true,
     "automerge": true,
     "schedule": [
-      "at any time"
+      "before 5am on monday"
     ],
     "groupName": "all dependencies",
     "groupSlug": "all"
