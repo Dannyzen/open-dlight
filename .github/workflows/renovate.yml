@@ -1,0 +1,93 @@
+name: Renovate
+
+on:
+  schedule:
+    # Run every 6 hours on GitHub-hosted runners (zero user-hosted infrastructure).
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry-run only (log discovered updates without creating/merging PRs)"
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+  pull-requests: write
+  issues: write
+  actions: write
+
+concurrency:
+  group: renovate-${{ github.repository }}
+  cancel-in-progress: false
+
+jobs:
+  renovate:
+    name: Renovate Dependency Watcher & Auto-Merge
+    runs-on: ubuntu-latest
+    steps:
+      - name: Configure Renovate runtime environment
+        env:
+          HAS_CUSTOM_TOKEN: ${{ secrets.RENOVATE_TOKEN != '' }}
+          IS_DRY_RUN: ${{ inputs.dry_run == true }}
+        run: |
+          set -euo pipefail
+          # Default GITHUB_TOKEN lacks the `workflows` OAuth scope required to push
+          # edits under `.github/workflows/**`. Exclude workflow paths only when
+          # running without a custom RENOVATE_TOKEN so grouped dependency PRs never
+          # hit a push-permission rejection.
+          if [[ "${HAS_CUSTOM_TOKEN}" != "true" ]]; then
+            echo 'RENOVATE_IGNORE_PATHS=["**/.github/workflows/**"]' >> "${GITHUB_ENV}"
+          fi
+          if [[ "${IS_DRY_RUN}" == "true" ]]; then
+            echo "RENOVATE_DRY_RUN=full" >> "${GITHUB_ENV}"
+          fi
+
+      - name: Run Renovate on GitHub-hosted runner
+        uses: renovatebot/github-action@v48.0.2
+        with:
+          token: ${{ secrets.RENOVATE_TOKEN || secrets.GITHUB_TOKEN }}
+        env:
+          LOG_LEVEL: info
+          RENOVATE_REPOSITORIES: ${{ github.repository }}
+          RENOVATE_ONBOARDING: "false"
+          RENOVATE_GIT_AUTHOR: "github-actions[bot] <41898282+github-actions[bot]@users.noreply.github.com>"
+
+      - name: Arm squash auto-merge & dispatch CI for open Renovate PRs
+        if: ${{ inputs.dry_run != true }}
+        env:
+          GH_TOKEN: ${{ secrets.RENOVATE_TOKEN || secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          prs="$(gh pr list --repo "${GITHUB_REPOSITORY}" --state open --json number,headRefName,headRefOid,autoMergeRequest)"
+          count="$(printf '%s' "${prs}" | jq '[.[] | select(.headRefName | startswith("renovate/"))] | length')"
+          if [[ "${count}" -eq 0 ]]; then
+            echo "No open Renovate PRs require CI dispatch or auto-merge."
+            exit 0
+          fi
+
+          printf '%s' "${prs}" | jq -c '.[] | select(.headRefName | startswith("renovate/"))' | while IFS= read -r pr; do
+            num="$(printf '%s' "${pr}" | jq -r '.number')"
+            branch="$(printf '%s' "${pr}" | jq -r '.headRefName')"
+            oid="$(printf '%s' "${pr}" | jq -r '.headRefOid')"
+            has_automerge="$(printf '%s' "${pr}" | jq -r '.autoMergeRequest != null')"
+
+            if [[ "${has_automerge}" != "true" ]]; then
+              echo "Enabling squash auto-merge on PR #${num} (${branch})..."
+              gh pr merge "${num}" --repo "${GITHUB_REPOSITORY}" --auto --squash --delete-branch
+            else
+              echo "Squash auto-merge already armed on PR #${num} (${branch})."
+            fi
+
+            # PRs created by GITHUB_TOKEN suppress automatic `pull_request` events;
+            # dispatch `ci.yml` against the Renovate branch so all required status
+            # checks run against HEAD and trigger GitHub auto-merge upon passing.
+            checks_count="$(gh api "repos/${GITHUB_REPOSITORY}/commits/${oid}/check-runs" --jq '.total_count')"
+            if [[ "${checks_count}" -eq 0 ]]; then
+              echo "Dispatching CI workflow for PR #${num} (${branch} @ ${oid})..."
+              gh workflow run ci.yml --repo "${GITHUB_REPOSITORY}" --ref "${branch}"
+            else
+              echo "PR #${num} (${oid}) already has ${checks_count} check-run(s)."
+            fi
+          done
