@@ -16,6 +16,7 @@ permissions:
   contents: write
   pull-requests: write
   issues: write
+  statuses: write
   actions: write
 
 concurrency:
@@ -34,11 +35,11 @@ jobs:
         run: |
           set -euo pipefail
           # Default GITHUB_TOKEN lacks the `workflows` OAuth scope required to push
-          # edits under `.github/workflows/**`. Exclude workflow paths only when
-          # running without a custom RENOVATE_TOKEN so grouped dependency PRs never
-          # hit a push-permission rejection.
+          # edits under `.github/workflows/**`. Force-disable the `github-actions`
+          # manager only when running without a custom RENOVATE_TOKEN so grouped
+          # dependency PRs never hit a push-permission rejection.
           if [[ "${HAS_CUSTOM_TOKEN}" != "true" ]]; then
-            echo 'RENOVATE_IGNORE_PATHS=["**/.github/workflows/**"]' >> "${GITHUB_ENV}"
+            echo 'RENOVATE_FORCE={"github-actions":{"enabled":false}}' >> "${GITHUB_ENV}"
           fi
           if [[ "${IS_DRY_RUN}" == "true" ]]; then
             echo "RENOVATE_DRY_RUN=full" >> "${GITHUB_ENV}"
